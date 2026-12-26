@@ -1,0 +1,31 @@
+name: Firmware
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare host and ESP32-C3 toolchains
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal --component rustfmt,clippy --target riscv32imc-unknown-none-elf
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config
+          cargo install --locked just --version 1.60.0
+          cargo install --locked espflash --version 4.3.0
+      - run: just ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: passport-c3-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            firmware/target/passport.bin
+            firmware/target/passport.json
+            firmware/target/diagnostics.bmp
+            firmware/target/riscv32imc-unknown-none-elf/release/ai-passport

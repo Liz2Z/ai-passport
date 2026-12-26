@@ -1,0 +1,14 @@
+[package]
+name = "passport-bsp"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+passport-core = { path = "../passport-core" }
+embedded-hal = "1"
+
+[target.'cfg(target_os = "none")'.dependencies]
+esp-hal = { version = "=1.0.0", features = ["esp32c3", "unstable"] }
+esp-println = { version = "=0.16.1", default-features = false, features = ["esp32c3","jtag-serial","critical-section"] }
+nb = "1"
