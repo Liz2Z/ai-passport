@@ -1,6 +1,7 @@
 //! Microphone and diagnostic applications. BLE transport is device-only.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod air_mouse;
 #[cfg(target_os = "none")]
 mod ble_keyboard;
 #[cfg(target_os = "none")]
@@ -10,13 +11,14 @@ mod bonding;
 pub mod keyboard;
 pub mod mic;
 pub mod modes;
+pub mod mouse;
 mod view;
 use mic::MicLink;
 use modes::{MicNotice, Mode, OkGesture};
 use passport_core::{Application, Event, FRAMES, Key, KeyEvent, Pcm, RATE, Tile, adpcm};
 use view::View;
 
-/// Hardware, microphone and Mac voice-input modes with long-OK navigation.
+/// Hardware, microphone, Mac voice-input and air-mouse modes.
 pub struct MicApp<'a> {
     link: &'a MicLink,
     live: view::MicView,
@@ -26,6 +28,7 @@ pub struct MicApp<'a> {
     ok: OkGesture,
     now: u64,
     notice_until: u64,
+    mouse: air_mouse::AirMouse,
 }
 impl<'a> MicApp<'a> {
     pub fn new(link: &'a MicLink) -> Self {
@@ -38,6 +41,7 @@ impl<'a> MicApp<'a> {
             ok: OkGesture::Idle,
             now: 0,
             notice_until: 0,
+            mouse: air_mouse::AirMouse::default(),
         }
     }
     fn refresh(&mut self) {
@@ -48,6 +52,10 @@ impl<'a> MicApp<'a> {
         self.live.dropped = self.link.dropped();
         self.live.keyboard = self.link.keyboard.ready();
         self.live.pairing_code = self.link.keyboard.pairing_code();
+        self.mouse.set_config(self.link.mouse.config());
+        self.mouse
+            .set_ready(self.link.mouse.ready() && self.link.keyboard.pairing_code().is_none());
+        self.live.mouse = self.mouse.status();
     }
     fn mute(&self) {
         self.link.set_armed(false);
@@ -56,6 +64,8 @@ impl<'a> MicApp<'a> {
 
     fn next_mode(&mut self) {
         self.mute();
+        self.link.mouse.clear();
+        self.mouse.on_mode_change();
         self.live.mode = self.live.mode.next();
         self.live.notice = None;
         self.live.level = 0;
@@ -67,6 +77,12 @@ impl<'a> MicApp<'a> {
             Mode::Hardware => return,
             Mode::VoiceInput => {
                 self.link.keyboard.tap(keyboard::ENTER);
+                return;
+            }
+            Mode::AirMouse => {
+                self.mouse.toggle_pause();
+                self.link.mouse.clear_motion();
+                self.refresh();
                 return;
             }
             Mode::Microphone => (),
@@ -92,6 +108,10 @@ impl<'a> MicApp<'a> {
         match event {
             KeyEvent::Pressed(key) => {
                 self.live.key = Some(key);
+                if self.live.mode == Mode::AirMouse {
+                    self.mouse.suppress_click();
+                    self.link.mouse.clear_motion();
+                }
                 let pairing = self.link.keyboard.pairing_code().is_some();
                 if key == Key::Ok {
                     self.ok = if pairing {
@@ -110,6 +130,8 @@ impl<'a> MicApp<'a> {
                         }
                         (Mode::VoiceInput, Key::Up) => self.link.keyboard.tap(keyboard::F13),
                         (Mode::VoiceInput, Key::Down) => self.link.keyboard.tap(keyboard::F14),
+                        (Mode::AirMouse, Key::Up) => self.link.mouse.tap(mouse::LEFT),
+                        (Mode::AirMouse, Key::Down) => self.link.mouse.tap(mouse::RIGHT),
                         _ => (),
                     }
                 }
@@ -117,6 +139,10 @@ impl<'a> MicApp<'a> {
             KeyEvent::Released(key) => {
                 if self.live.key == Some(key) {
                     self.live.key = None;
+                }
+                if self.live.mode == Mode::AirMouse {
+                    self.mouse.suppress_click();
+                    self.link.mouse.clear_motion();
                 }
                 if key == Key::Ok {
                     let gesture = core::mem::take(&mut self.ok);
@@ -149,7 +175,22 @@ impl Application for MicApp<'_> {
                 }
             }
             Event::Battery(reading) => self.live.battery = reading,
-            Event::Motion(_) | Event::MotionLost => (),
+            Event::Motion(sample, now_us) => {
+                if self.live.mode == Mode::AirMouse {
+                    self.mouse.set_config(self.link.mouse.config());
+                    self.mouse.set_ready(
+                        self.link.mouse.ready() && self.link.keyboard.pairing_code().is_none(),
+                    );
+                    if let Some([x, y]) = self.mouse.sample(sample, now_us, self.live.key.is_some())
+                    {
+                        self.link.mouse.move_by(x, y);
+                    }
+                }
+            }
+            Event::MotionLost => {
+                self.mouse.lost();
+                self.link.mouse.clear_motion();
+            }
             Event::Tick(now) => {
                 self.now = now;
                 self.refresh();
@@ -236,7 +277,7 @@ impl Application for Diagnostics {
                     self.live.level = 0;
                 }
             }
-            Event::Motion(s) => self.live.axes = Some(s.gyro_dps.map(|x| x as i16)),
+            Event::Motion(s, _) => self.live.axes = Some(s.gyro_dps.map(|x| x as i16)),
             Event::MotionLost => self.live.axes = None,
             Event::Battery(_) => (),
             Event::Tick(_) => {

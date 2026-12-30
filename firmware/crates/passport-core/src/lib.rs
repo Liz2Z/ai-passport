@@ -27,7 +27,8 @@ pub struct BatteryReading {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
     Key(KeyEvent),
-    Motion(Sample),
+    /// Motion sample and monotonic microseconds since boot.
+    Motion(Sample, u64),
     MotionLost,
     Audio(bool),
     /// None clears unavailable or invalid fuel-gauge readings.

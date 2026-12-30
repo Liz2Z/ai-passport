@@ -14,6 +14,7 @@
 //! `8c1f0002-…`, control `8c1f0003-…`, status `8c1f0004-…`. The receiver
 //! matches the canonical form, so it tolerates either byte order.
 use crate::{
+    air_mouse::{CONFIG_BYTES, MouseConfig},
     ble_keyboard::{DeviceInformationService, KeyboardService},
     bonding::BondStore,
     mic::{LinkState, MicLink},
@@ -44,26 +45,29 @@ struct MicService {
     /// no audio can be pulled by a host that has not subscribed.
     #[characteristic(uuid = "8c1f0002-2a0c-4d9a-bc7f-a1b2c3d4e5f0", value = [0; 166], notify)]
     audio: [u8; 166],
-    /// Write 0 to stop the stream remotely. Starting stays behind the OK key.
-    #[characteristic(uuid = "8c1f0003-2a0c-4d9a-bc7f-a1b2c3d4e5f0", value = 0, write)]
-    control: u8,
-    /// [state, armed, dropped u32 LE, seq u16 LE]; state: 0 advertising,
-    /// 1 connected, 2 streaming.
-    #[characteristic(uuid = "8c1f0004-2a0c-4d9a-bc7f-a1b2c3d4e5f0", value = [0; 8], read)]
-    status: [u8; 8],
+    /// Control channel:
+    /// - `[0]` stops microphone streaming remotely (starting stays behind OK).
+    /// - `[1, <16-byte MouseConfig>]` updates air-mouse tuning and persists to NVS.
+    #[characteristic(uuid = "8c1f0003-2a0c-4d9a-bc7f-a1b2c3d4e5f0", value = [0; 1 + CONFIG_BYTES], write)]
+    control: [u8; 1 + CONFIG_BYTES],
+    /// `[state, armed, dropped u32 LE, seq u16 LE, <16-byte MouseConfig>]`;
+    /// state: 0 advertising, 1 connected, 2 streaming.
+    #[characteristic(uuid = "8c1f0004-2a0c-4d9a-bc7f-a1b2c3d4e5f0", value = [0; 8 + CONFIG_BYTES], read)]
+    status: [u8; 8 + CONFIG_BYTES],
 }
 
-fn status_bytes(link: &MicLink) -> [u8; 8] {
+fn status_bytes(link: &MicLink) -> [u8; 8 + CONFIG_BYTES] {
     let state = match link.state() {
         LinkState::Advertising => 0u8,
         LinkState::Connected => 1,
         LinkState::Streaming => 2,
     };
-    let mut value = [0u8; 8];
+    let mut value = [0u8; 8 + CONFIG_BYTES];
     value[0] = state;
     value[1] = u8::from(link.armed());
     value[2..6].copy_from_slice(&link.dropped().to_le_bytes());
     value[6..8].copy_from_slice(&link.seq().to_le_bytes());
+    value[8..].copy_from_slice(&link.mouse.config().to_bytes());
     value
 }
 
@@ -81,6 +85,15 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
         Some((bond, notifications)) => (Some(bond), notifications),
         None => (None, 0),
     };
+    let saved_mouse = match bonds.load_mouse_config() {
+        Ok(Some(bytes)) => MouseConfig::from_bytes(&bytes).unwrap_or_default(),
+        Ok(None) => MouseConfig::DEFAULT,
+        Err(e) => {
+            println!("mouse config load failed {:?}", e);
+            MouseConfig::DEFAULT
+        }
+    };
+    link.mouse.set_config(saved_mouse);
     let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
     // The BLE controller enables the hardware entropy source before this call.
@@ -104,6 +117,7 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
         appearance: &appearance::human_interface_device::KEYBOARD,
     }))
     .expect("gatt table");
+    let _ = server.set(&server.mic.status, &status_bytes(link));
 
     // Advertisement: flags plus the on-air (little endian, byte-reversed)
     // service UUID; the name goes in the scan response.
@@ -190,19 +204,22 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
             }
             println!("ble connected");
             link.set_link_state(LinkState::Connected);
-            let mut last_status = [u8::MAX; 8];
+            let mut last_status = [u8::MAX; 8 + CONFIG_BYTES];
             let mut mtu_warned = false;
             let mut report_subscribed = false;
             let mut boot_subscribed = false;
+            let mut mouse_subscribed = false;
             let mut boot_protocol = false;
             let mut suspended = false;
             let mut confirm_pending = false;
             let mut restored_notifications = false;
-            let mut subscription_written = false;
+            let mut subscriptions_written = 0u8;
             let mut next_key_report = embassy_time::Instant::now();
+            let mut next_mouse_report = embassy_time::Instant::now();
             let _ = server.set(&server.keyboard.protocol, &1);
             let _ = server.set(&server.keyboard.input, &[0; 8]);
             let _ = server.set(&server.keyboard.boot_input, &[0; 8]);
+            let _ = server.set(&server.keyboard.mouse_input, &[0; 3]);
             'session: loop {
                 let pump = embassy_time::Timer::after_millis(4);
                 match select(conn.next(), pump).await {
@@ -212,10 +229,12 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                         break 'session;
                     }
                     Either::First(GattConnectionEvent::PassKeyConfirm(code)) => {
+                        link.mouse.set_ready(false);
                         confirm_pending = true;
                         link.keyboard.set_pairing_code(Some(code.value()));
                     }
                     Either::First(GattConnectionEvent::PassKeyDisplay(code)) => {
+                        link.mouse.set_ready(false);
                         confirm_pending = false;
                         link.keyboard.set_pairing_code(Some(code.value()));
                     }
@@ -225,8 +244,9 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                         if let Some(bond) = bond.filter(|b| b.is_bonded)
                             && saved_bond.as_ref() != Some(&bond)
                         {
-                            let notifications =
-                                u8::from(report_subscribed) | (u8::from(boot_subscribed) << 1);
+                            let notifications = u8::from(report_subscribed)
+                                | (u8::from(boot_subscribed) << 1)
+                                | (u8::from(mouse_subscribed) << 2);
                             match bonds.save(&bond, notifications) {
                                 Ok(()) => {
                                     saved_bond = Some(bond);
@@ -247,13 +267,17 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                     }) => {
                         let handle = write.handle();
                         if Some(handle) == server.keyboard.input.cccd_handle {
-                            subscription_written = true;
+                            subscriptions_written |= 1;
                             report_subscribed = write.data() == [1, 0];
                             link.keyboard.set_ready(false);
                         } else if Some(handle) == server.keyboard.boot_input.cccd_handle {
-                            subscription_written = true;
+                            subscriptions_written |= 2;
                             boot_subscribed = write.data() == [1, 0];
                             link.keyboard.set_ready(false);
+                        } else if Some(handle) == server.keyboard.mouse_input.cccd_handle {
+                            subscriptions_written |= 4;
+                            mouse_subscribed = write.data() == [1, 0];
+                            link.mouse.set_ready(false);
                         } else if handle == server.keyboard.protocol.handle {
                             if !matches!(write.data(), [0] | [1]) {
                                 if let Ok(reply) = write.reject(AttErrorCode::VALUE_NOT_ALLOWED) {
@@ -263,9 +287,11 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                             }
                             boot_protocol = write.data() == [0];
                             link.keyboard.set_ready(false);
+                            link.mouse.set_ready(false);
                         } else if handle == server.keyboard.control.handle {
                             suspended = write.data() != [1];
                             link.keyboard.set_ready(false);
+                            link.mouse.set_ready(false);
                         }
                         if Some(handle) == server.mic.audio.cccd_handle {
                             let on = write.data() == [0x01, 0x00].as_slice();
@@ -281,11 +307,42 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                                 println!("audio unsubscribed");
                             }
                         } else if handle == server.mic.control.handle {
-                            let cmd = write.value(&server.mic.control).unwrap_or(1);
-                            if cmd == 0 {
-                                link.set_armed(false);
-                                link.clear_queue();
-                                println!("remote stop");
+                            match write.data() {
+                                [0] => {
+                                    link.set_armed(false);
+                                    link.clear_queue();
+                                    println!("remote stop");
+                                }
+                                [1, payload @ ..] => {
+                                    let Some(cfg) = MouseConfig::from_bytes(payload) else {
+                                        if let Ok(reply) =
+                                            write.reject(AttErrorCode::VALUE_NOT_ALLOWED)
+                                        {
+                                            reply.send().await;
+                                        }
+                                        continue;
+                                    };
+                                    let bytes = cfg.to_bytes();
+                                    link.mouse.set_config(cfg);
+                                    let status = status_bytes(link);
+                                    let _ = server.set(&server.mic.status, &status);
+                                    last_status = status;
+                                    if let Err(e) = bonds.save_mouse_config(&bytes) {
+                                        println!("mouse config save failed {:?}", e);
+                                    } else {
+                                        println!(
+                                            "mouse config saved min={} max={} dz={}",
+                                            cfg.min_gain_x10, cfg.max_gain_x10, cfg.dead_zone_x100
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    if let Ok(reply) = write.reject(AttErrorCode::VALUE_NOT_ALLOWED)
+                                    {
+                                        reply.send().await;
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         if let Ok(reply) = write.accept() {
@@ -311,14 +368,19 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                         // recognized peer, and respect any fresh subscription.
                         if encrypted && !restored_notifications {
                             restored_notifications = true;
-                            if !subscription_written
-                                && saved_bond.as_ref().is_some_and(|b| {
-                                    b.identity.match_identity(&conn.raw().peer_identity())
-                                })
-                                && let Some(table) = server.get_cccd_table(conn.raw())
+                            if saved_bond.as_ref().is_some_and(|b| {
+                                b.identity.match_identity(&conn.raw().peer_identity())
+                            }) && let Some(table) = server.get_cccd_table(conn.raw())
                             {
-                                report_subscribed = saved_notifications & 1 != 0;
-                                boot_subscribed = saved_notifications & 2 != 0;
+                                if subscriptions_written & 1 == 0 {
+                                    report_subscribed = saved_notifications & 1 != 0;
+                                }
+                                if subscriptions_written & 2 == 0 {
+                                    boot_subscribed = saved_notifications & 2 != 0;
+                                }
+                                if subscriptions_written & 4 == 0 {
+                                    mouse_subscribed = saved_notifications & 4 != 0;
+                                }
                                 let mut entries = *table.inner();
                                 for (handle, value) in &mut entries {
                                     if Some(*handle) == server.keyboard.input.cccd_handle {
@@ -327,13 +389,18 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                                         == server.keyboard.boot_input.cccd_handle
                                     {
                                         value.set_notify(boot_subscribed);
+                                    } else if Some(*handle)
+                                        == server.keyboard.mouse_input.cccd_handle
+                                    {
+                                        value.set_notify(mouse_subscribed);
                                     }
                                 }
                                 server.set_cccd_table(conn.raw(), CccdTable::new(entries));
                             }
                         }
-                        let notifications =
-                            u8::from(report_subscribed) | (u8::from(boot_subscribed) << 1);
+                        let notifications = u8::from(report_subscribed)
+                            | (u8::from(boot_subscribed) << 1)
+                            | (u8::from(mouse_subscribed) << 2);
                         if encrypted
                             && notifications != saved_notifications
                             && let Some(bond) = saved_bond
@@ -343,7 +410,7 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                             match bonds.save(bond, notifications) {
                                 Ok(()) => saved_notifications = notifications,
                                 Err(_) => {
-                                    println!("keyboard subscription save failed");
+                                    println!("HID subscription save failed");
                                     break 'session;
                                 }
                             }
@@ -357,6 +424,13 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                                 } else {
                                     report_subscribed
                                 },
+                        );
+                        link.mouse.set_ready(
+                            encrypted
+                                && !suspended
+                                && !boot_protocol
+                                && mouse_subscribed
+                                && link.keyboard.pairing_code().is_none(),
                         );
                         // Key reports take priority over audio. Every tap includes
                         // its release; a stalled notification disconnects instead
@@ -380,6 +454,23 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                                 _ => break 'session,
                             }
                             next_key_report = embassy_time::Instant::now()
+                                + embassy_time::Duration::from_millis(12);
+                        }
+                        if link.mouse.ready()
+                            && embassy_time::Instant::now() >= next_mouse_report
+                            && let Some(report) = link.mouse.pop()
+                        {
+                            match select(
+                                server.keyboard.mouse_input.notify(&conn, &report),
+                                embassy_time::Timer::after_millis(100),
+                            )
+                            .await
+                            {
+                                Either::First(Ok(())) => (),
+                                // A lost click release must not leave a held button.
+                                _ => break 'session,
+                            }
+                            next_mouse_report = embassy_time::Instant::now()
                                 + embassy_time::Duration::from_millis(12);
                         }
                         let mtu = conn.raw().att_mtu();

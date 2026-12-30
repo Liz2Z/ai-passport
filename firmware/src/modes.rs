@@ -5,6 +5,7 @@ pub enum Mode {
     Hardware,
     Microphone,
     VoiceInput,
+    AirMouse,
 }
 
 impl Mode {
@@ -12,7 +13,8 @@ impl Mode {
         match self {
             Self::Hardware => Self::Microphone,
             Self::Microphone => Self::VoiceInput,
-            Self::VoiceInput => Self::Hardware,
+            Self::VoiceInput => Self::AirMouse,
+            Self::AirMouse => Self::Hardware,
         }
     }
 }

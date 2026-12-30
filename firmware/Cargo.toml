@@ -22,7 +22,9 @@ test = false
 [dependencies]
 passport-core = { path = "crates/passport-core" }
 embedded-graphics.workspace = true
+fusion-ahrs = { version = "1.0.1", default-features = false }
 heapless = { version = "0.8", default-features = false }
+libm = "0.2"
 
 [target.'cfg(target_os = "none")'.dependencies]
 esp-hal = { version = "=1.0.0", features = ["esp32c3", "unstable"] }

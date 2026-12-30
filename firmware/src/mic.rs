@@ -27,6 +27,7 @@ pub enum LinkState {
 /// the receiver hides the sequence gap.
 pub struct MicLink {
     pub keyboard: crate::keyboard::KeyboardLink,
+    pub mouse: crate::mouse::MouseLink,
     slots: RefCell<[Frame; QUEUE]>,
     head: Cell<usize>,
     tail: Cell<usize>,
@@ -45,6 +46,7 @@ impl MicLink {
     pub const fn new() -> Self {
         Self {
             keyboard: crate::keyboard::KeyboardLink::new(),
+            mouse: crate::mouse::MouseLink::new(),
             slots: RefCell::new([[0; FRAME_BYTES]; QUEUE]),
             head: Cell::new(0),
             tail: Cell::new(0),
@@ -116,6 +118,8 @@ impl MicLink {
     /// Drop per-connection decisions. Called when advertising restarts.
     pub fn reset_session(&self) {
         self.keyboard.reset();
+        self.mouse.set_ready(false);
+        self.mouse.clear();
         self.clear_queue();
         self.set_subscribed(false);
         self.set_armed(false);

@@ -14,6 +14,7 @@
 BlackHole 是独立的虚拟音频驱动，本应用不静默安装它。仅使用蓝牙宏键无需启动接收端。
 接收端断线后每 5 秒尝试重连；重连后必须重新按 OK，不能自动开麦。
 设备的语音输入模式中，UP 和 DOWN 发送 F13、F14，短按 OK 发送 Enter，与接收端的启停独立。硬件模式用这两个键调亮度，纯麦克风模式忽略这两个键。
+第四个空中鼠标模式用转动控制光标，UP/DOWN 单击左右键，短按 OK 暂停或恢复移动；这个模式直接使用 Mac 的标准蓝牙 HID 驱动，无需接收端。升级后若 Mac 仍只识别键盘，可忽略 `Passport Mic` 后重新配对。
 
 应用双击即可运行，也可在菜单栏选择“退出”。退出会停止本次登录服务，不删除登录启动配置。
 取消勾选“登录时启动”可取消以后自动启动；点击“停止接收”只暂停蓝牙音频，不退出应用。
@@ -24,13 +25,20 @@ BlackHole 是独立的虚拟音频驱动，本应用不静默安装它。仅使�
 日志只包含连接、错误和音频计数，不保存原始音频，位于 `~/Library/Logs/AI Passport/`。
 应用启动时轮换超过 2 MiB 的接收日志。首次安装前的旧 Python 接收进程需要先退出，避免重复写入音频设备。
 
-可直接用安装后的可执行文件管理服务：
+可直接用安装后的可执行文件管理服务或实时调节空中鼠标参数（立即生效并持久化到设备 NVS）：
 
 ```sh
 "$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" service status
 "$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" service stop
 "$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" service start
 "$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" service uninstall
+
+# 查看/调整空中鼠标灵敏度（也可在菜单栏「鼠标灵敏度」切换预设档位）
+"$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" mouse get
+"$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" mouse set --preset high
+"$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" mouse set --min-gain 16 --max-gain 40 --dead-zone 0.6
+"$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" mouse set --scale 1.3
+"$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" mouse reset
 ```
 
 `uninstall` 只移除登录服务，保留应用和日志。服务定义位于

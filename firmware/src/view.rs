@@ -1,4 +1,5 @@
 use crate::{
+    air_mouse::Status as MouseStatus,
     mic::LinkState,
     modes::{MicNotice, Mode},
 };
@@ -124,6 +125,7 @@ pub struct MicView {
     pub notice: Option<MicNotice>,
     pub battery: Option<BatteryReading>,
     pub keyboard: bool,
+    pub mouse: MouseStatus,
     pub pairing_code: Option<u32>,
     pub light: u8,
     pub audio: bool,
@@ -142,6 +144,7 @@ impl Default for MicView {
             notice: None,
             battery: None,
             keyboard: false,
+            mouse: MouseStatus::NoHost,
             pairing_code: None,
             light: 40,
             audio: false,
@@ -160,11 +163,12 @@ impl MicView {
         let _ = t.clear(BG);
         text(t, 16, 15, "AI Passport", Color::WHITE, true);
         let mode_name = match self.mode {
-            Mode::Hardware => "HW 1/3",
-            Mode::Microphone => "MIC 2/3",
-            Mode::VoiceInput => "VOICE 3/3",
+            Mode::Hardware => "HW 1/4",
+            Mode::Microphone => "MIC 2/4",
+            Mode::VoiceInput => "VOICE 3/4",
+            Mode::AirMouse => "MOUSE 4/4",
         };
-        text(t, 154, 19, mode_name, MINT, false);
+        text(t, 147, 19, mode_name, MINT, false);
         for (x, c) in [(16, Color::RED), (86, Color::GREEN), (156, Color::BLUE)] {
             rect(t, x, 46, 68, 3, c);
         }
@@ -184,6 +188,10 @@ impl MicView {
             }
             Mode::Microphone => {
                 self.draw_mic_notice(t);
+                return;
+            }
+            Mode::AirMouse => {
+                self.draw_mouse(t);
                 return;
             }
             Mode::VoiceInput => (),
@@ -220,6 +228,24 @@ impl MicView {
         }
         text(t, 16, 287, "UP/DOWN Macro   OK Enter", SOFT, false);
         text(t, 16, 305, "HOLD OK: next mode", SOFT, false);
+    }
+
+    fn draw_mouse(self, t: &mut Tile) {
+        let (label, color) = match self.mouse {
+            MouseStatus::NoHost => ("NO MOUSE LINK", GOLD),
+            MouseStatus::NoSensor => ("IMU OFFLINE", GOLD),
+            MouseStatus::Paused => ("PAUSED", GOLD),
+            MouseStatus::Calibrating => ("HOLD STILL 1 SEC", GOLD),
+            MouseStatus::Tracking => ("TRACKING", MINT),
+        };
+        text(t, 16, 72, "AIR MOUSE", Color::WHITE, true);
+        text(t, 16, 110, label, color, false);
+        text(t, 16, 151, "Screen up, top forward", SOFT, false);
+        text(t, 16, 174, "Turn left/right, tilt up/down", SOFT, false);
+        text(t, 16, 211, "UP     Left click", SOFT, false);
+        text(t, 16, 234, "DOWN   Right click", SOFT, false);
+        text(t, 16, 266, "OK     Pause / resume", MINT, false);
+        text(t, 16, 302, "HOLD OK: next mode", SOFT, false);
     }
 
     fn draw_hardware(self, t: &mut Tile) {

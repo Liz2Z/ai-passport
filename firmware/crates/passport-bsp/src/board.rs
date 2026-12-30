@@ -37,6 +37,10 @@ fn millis() -> u64 {
     Instant::now().duration_since_epoch().as_millis()
 }
 
+fn micros() -> u64 {
+    Instant::now().duration_since_epoch().as_micros()
+}
+
 struct Panel {
     display: Option<Display>,
     tile: Tile,
@@ -192,7 +196,7 @@ impl<'a> Runtime<'a> {
         {
             self.next_motion = now + 20;
             match imu.read(&mut self.bus) {
-                Ok(Some(s)) if self.gate.accept(now) => app.event(Event::Motion(s)),
+                Ok(Some(s)) if self.gate.accept(now) => app.event(Event::Motion(s, micros())),
                 Err(e) => {
                     self.next_motion = now + 500;
                     println!("imu error={:?}", e);

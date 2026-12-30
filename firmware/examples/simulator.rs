@@ -28,10 +28,13 @@ fn main() -> std::io::Result<()> {
     let mut app = Diagnostics::default();
     let boot = frame(&mut app);
     app.event(Event::Audio(true));
-    app.event(Event::Motion(Sample {
-        acceleration_g: [0., 0., 1.],
-        gyro_dps: [-72., 34., 105.],
-    }));
+    app.event(Event::Motion(
+        Sample {
+            acceleration_g: [0., 0., 1.],
+            gyro_dps: [-72., 34., 105.],
+        },
+        20_000,
+    ));
     app.capture(&[4960; FRAMES]);
     app.event(Event::Tick(100));
     app.event(Event::Key(KeyEvent::Pressed(Key::Up)));

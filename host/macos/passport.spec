@@ -7,7 +7,13 @@ version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["versi
 a = Analysis(
     [str(root / "entry.py")],
     pathex=[str(root / "src")],
-    hiddenimports=["passport_mic.menu", "passport_mic.macos", "AppKit", "Foundation"],
+    hiddenimports=[
+        "passport_mic.menu",
+        "passport_mic.macos",
+        "passport_mic.mouse_config",
+        "AppKit",
+        "Foundation",
+    ],
     excludes=["tkinter", "pytest"],
 )
 pyz = PYZ(a.pure)

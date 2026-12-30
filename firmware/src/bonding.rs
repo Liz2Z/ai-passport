@@ -10,6 +10,7 @@ use trouble_host::{
 
 const NAMESPACE: Key = Key::from_array(b"passport_hid");
 const BOND: Key = Key::from_array(b"bond");
+const MOUSE_CONFIG: Key = Key::from_array(b"mouse_cfg");
 
 pub struct BondStore(Nvs<FlashStorage<'static>>);
 
@@ -25,7 +26,7 @@ impl BondStore {
             Err(Error::NamespaceNotFound | Error::KeyNotFound) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if bytes.len() != 42 || bytes[0] != 1 || bytes[24] > 1 || bytes[41] > 3 {
+        if bytes.len() != 42 || bytes[0] != 1 || bytes[24] > 1 || bytes[41] > 7 {
             return Err(Error::CorruptedData);
         }
         let security_level = match bytes[1] {
@@ -68,9 +69,22 @@ impl BondStore {
             bytes[24] = 1;
             bytes[25..41].copy_from_slice(&irk.0.to_le_bytes());
         }
-        // Only keyboard CCCDs persist. Microphone subscription never resumes
+        // Only HID CCCDs persist (keyboard, boot keyboard, mouse). Microphone never resumes
         // from storage; the receiver and a new OK press are always required.
-        bytes[41] = notifications & 3;
+        bytes[41] = notifications & 7;
         self.0.set(&NAMESPACE, &BOND, bytes.as_slice())
+    }
+
+    pub fn load_mouse_config(&mut self) -> Result<Option<[u8; 16]>, Error> {
+        let bytes: Vec<u8> = match self.0.get(&NAMESPACE, &MOUSE_CONFIG) {
+            Ok(bytes) => bytes,
+            Err(Error::NamespaceNotFound | Error::KeyNotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(bytes.as_slice().try_into().ok())
+    }
+
+    pub fn save_mouse_config(&mut self, bytes: &[u8; 16]) -> Result<(), Error> {
+        self.0.set(&NAMESPACE, &MOUSE_CONFIG, bytes.as_slice())
     }
 }
