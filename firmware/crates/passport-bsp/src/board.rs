@@ -92,6 +92,13 @@ impl Panel {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodecState {
+    Unknown,
+    Sleeping,
+    Awake,
+}
+
 pub(crate) struct Runtime<'a> {
     bus: I2c<'static, Blocking>,
     imu: Option<Motion>,
@@ -104,6 +111,7 @@ pub(crate) struct Runtime<'a> {
     panel: Panel,
     backlight: &'a dyn Fn(u8) -> bool,
     codec: Retry,
+    codec_state: CodecState,
     volume: Option<u8>,
     online: Option<bool>,
 }
@@ -134,6 +142,7 @@ impl<'a> Runtime<'a> {
             },
             backlight,
             codec: Retry::default(),
+            codec_state: CodecState::Unknown,
             volume: None,
             online: None,
         }
@@ -144,43 +153,70 @@ impl<'a> Runtime<'a> {
             app.event(Event::Audio(ready));
         }
     }
+    fn sleep_codec(&mut self, now: u64, app: &mut impl Application) {
+        if self.codec_state == CodecState::Sleeping || !self.codec.ready(now) {
+            return;
+        }
+        match crate::audio::sleep(&mut self.bus) {
+            Ok(()) => {
+                self.codec_state = CodecState::Sleeping;
+                self.volume = None;
+                self.codec.success();
+                self.audio_status(app, true);
+            }
+            Err(e) => {
+                println!("codec sleep error={:?}", e);
+                self.codec_state = CodecState::Unknown;
+                self.volume = None;
+                self.codec.failed(now);
+                self.audio_status(app, false);
+            }
+        }
+    }
     /// One service pass without pacing. Async runtimes yield between calls.
     pub(crate) fn poll(
         &mut self,
         app: &mut impl Application,
         stream: Option<&mut audio::stream::Audio<'_>>,
-    ) -> bool {
+    ) -> audio::stream::Control {
         let now = millis();
-        if let Some(audio) = stream {
+        let want_audio = app.audio_active();
+        if !want_audio {
+            self.sleep_codec(now, app);
+        } else if let Some(audio) = stream {
             if self.codec.ready(now) {
                 let volume = app.volume().min(100);
-                if self.volume != Some(volume) {
-                    let init = if self.volume.is_none() {
+                if self.codec_state != CodecState::Awake || self.volume != Some(volume) {
+                    let init = if self.codec_state != CodecState::Awake {
                         crate::audio::init(&mut self.bus, &mut Delay::new())
                     } else {
                         Ok(())
                     };
                     match init.and_then(|_| crate::audio::volume(&mut self.bus, volume)) {
                         Ok(()) => {
+                            self.codec_state = CodecState::Awake;
                             self.volume = Some(volume);
                             self.codec.success();
                         }
                         Err(e) => {
                             println!("codec error={:?}", e);
+                            self.codec_state = CodecState::Unknown;
                             self.volume = None;
                             self.codec.failed(now);
                         }
                     }
                 }
             }
-            self.audio_status(app, self.volume.is_some());
-            if let Err(e) = audio.poll(app, self.volume.is_some()) {
+            let awake = self.codec_state == CodecState::Awake;
+            self.audio_status(app, awake);
+            if let Err(e) = audio.poll(app, awake) {
                 println!("audio DMA restart {:?}", e);
+                let _ = crate::audio::sleep(&mut self.bus);
+                self.codec_state = CodecState::Unknown;
+                self.volume = None;
                 self.audio_status(app, false);
-                return false;
+                return audio::stream::Control::Restart;
             }
-        } else {
-            self.audio_status(app, false);
         }
         let now = millis();
         if let Some(mv) = self.source.read_mv()
@@ -214,16 +250,21 @@ impl<'a> Runtime<'a> {
             app.event(Event::Battery(reading));
         }
         self.panel.service(now, app, self.backlight);
-        true
+        if app.audio_active() {
+            audio::stream::Control::Active
+        } else {
+            self.sleep_codec(now, app);
+            audio::stream::Control::Sleep
+        }
     }
     fn service(
         &mut self,
         app: &mut impl Application,
         stream: Option<&mut audio::stream::Audio<'_>>,
-    ) -> bool {
-        let ok = self.poll(app, stream);
+    ) -> audio::stream::Control {
+        let control = self.poll(app, stream);
         Delay::new().delay_millis(1);
-        ok
+        control
     }
 }
 
@@ -286,13 +327,7 @@ pub fn run(p: Peripherals, mut app: impl Application) -> ! {
             p.I2S0,
             p.DMA_CH0,
             (p.GPIO6, p.GPIO5, p.GPIO3, p.GPIO2, p.GPIO4),
-            |stream| {
-                if let Some(s) = stream {
-                    while rt.service(&mut app, Some(s)) {}
-                } else {
-                    rt.service(&mut app, None);
-                }
-            },
+            |stream| rt.service(&mut app, stream),
         )
     })
 }

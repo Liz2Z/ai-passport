@@ -4,6 +4,7 @@
 //! borrows the application while the BLE loop only touches this link, and no
 //! borrow spans an await, so interior mutability is sufficient.
 #![forbid(unsafe_code)]
+use crate::modes::DeviceSettings;
 use core::cell::{Cell, RefCell};
 use passport_core::adpcm::{Block, FRAME_BYTES, Frame};
 
@@ -36,6 +37,8 @@ pub struct MicLink {
     state: Cell<LinkState>,
     subscribed: Cell<bool>,
     armed: Cell<bool>,
+    loaded_settings: Cell<Option<DeviceSettings>>,
+    pending_settings: Cell<Option<DeviceSettings>>,
 }
 impl Default for MicLink {
     fn default() -> Self {
@@ -55,6 +58,8 @@ impl MicLink {
             state: Cell::new(LinkState::Advertising),
             subscribed: Cell::new(false),
             armed: Cell::new(false),
+            loaded_settings: Cell::new(None),
+            pending_settings: Cell::new(None),
         }
     }
     /// Queue one encoded block. Stamps the next sequence number.
@@ -114,6 +119,23 @@ impl MicLink {
     }
     pub fn set_armed(&self, on: bool) {
         self.armed.set(on);
+    }
+    /// Publish settings loaded from NVS on boot so the application adopts them.
+    pub fn set_loaded_settings(&self, settings: DeviceSettings) {
+        self.loaded_settings.set(Some(settings));
+    }
+    pub fn take_loaded_settings(&self) -> Option<DeviceSettings> {
+        self.loaded_settings.take()
+    }
+    /// Queue updated settings for persistence in NVS.
+    pub fn save_settings(&self, settings: DeviceSettings) {
+        self.pending_settings.set(Some(settings));
+    }
+    pub fn has_settings_save(&self) -> bool {
+        self.pending_settings.get().is_some()
+    }
+    pub fn take_settings_save(&self) -> Option<DeviceSettings> {
+        self.pending_settings.take()
     }
     /// Drop per-connection decisions. Called when advertising restarts.
     pub fn reset_session(&self) {

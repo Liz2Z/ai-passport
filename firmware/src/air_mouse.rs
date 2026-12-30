@@ -280,9 +280,15 @@ impl AirMouse {
     }
 
     pub fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
-        self.quiet();
-        self.reset_seed_window();
+        self.set_paused(!self.paused);
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused != paused {
+            self.paused = paused;
+            self.quiet();
+            self.reset_seed_window();
+        }
     }
 
     pub fn lost(&mut self) {

@@ -41,6 +41,29 @@ pub fn init<B: I2c>(bus: &mut B, delay: &mut impl DelayNs) -> Result<(), B::Erro
     }
     Ok(())
 }
+/// Put ES8311 into lowest-power hardware sleep (mute, power down analog blocks,
+/// gate internal clocks, clear CSM_ON with reset bits). Call [`init`] after
+/// restarting I2S clocks to wake the codec.
+#[cfg(target_os = "none")]
+pub fn sleep<B: I2c>(bus: &mut B) -> Result<(), B::Error> {
+    for pair in [
+        [0x32, 0x00],
+        [0x17, 0x00],
+        [0x0e, 0xff],
+        [0x12, 0x02],
+        [0x13, 0x00],
+        [0x14, 0x00],
+        [0x0d, 0xfa],
+        [0x15, 0x00],
+        [0x37, 0x08],
+        [0x45, 0x01],
+        [0x01, 0x00],
+        [0x00, 0x1f],
+    ] {
+        bus.write(ADDR, &pair)?;
+    }
+    Ok(())
+}
 /// Clamp the DAC to 0 dB at 100%.
 pub fn volume<B: I2c>(bus: &mut B, percent: u8) -> Result<(), B::Error> {
     bus.write(ADDR, &[0x32, (percent.min(100) as u16 * 0xbf / 100) as u8])
@@ -107,6 +130,12 @@ pub mod stream {
         GPIO2<'static>,
         GPIO4<'static>,
     );
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Control {
+        Active,
+        Sleep,
+        Restart,
+    }
     // TX supplies BCLK/WS. RX must follow that same WS edge, not start
     // an independent frame counter before TX starts (ESP-IDF full duplex).
     fn share_clocks() {
@@ -118,11 +147,28 @@ pub mod stream {
         regs.tx_conf().modify(|_, w| w.tx_update().set_bit());
         regs.rx_conf().modify(|_, w| w.rx_update().set_bit());
     }
+    fn clocks_enable(on: bool) {
+        let regs = I2S0::regs();
+        if on {
+            regs.tx_clkm_conf()
+                .modify(|_, w| w.clk_en().set_bit().tx_clk_active().set_bit());
+            regs.rx_clkm_conf()
+                .modify(|_, w| w.rx_clk_active().set_bit());
+            share_clocks();
+        } else {
+            regs.tx_conf().modify(|_, w| w.tx_start().clear_bit());
+            regs.rx_conf().modify(|_, w| w.rx_start().clear_bit());
+            regs.rx_clkm_conf()
+                .modify(|_, w| w.rx_clk_active().clear_bit());
+            regs.tx_clkm_conf()
+                .modify(|_, w| w.tx_clk_active().clear_bit().clk_en().clear_bit());
+        }
+    }
     pub fn run(
         port: I2S0<'static>,
         dma: DMA_CH0<'static>,
         (mclk, bclk, ws, dout, din): Pins,
-        mut work: impl FnMut(Option<&mut Audio<'_>>),
+        mut work: impl FnMut(Option<&mut Audio<'_>>) -> Control,
     ) -> ! {
         let (rb, rd, tb, td) = esp_hal::dma_circular_buffers!(RING);
         let i2s = I2s::new(
@@ -144,6 +190,7 @@ pub mod stream {
         let mut rx = i2s.i2s_rx.with_din(din).build(rd);
         // Share TX bit and word clocks with RX, as in the local Gezi C3 driver.
         share_clocks();
+        clocks_enable(false);
         // A failed transfer must be dropped before its buffers can be rearmed.
         // Continue servicing the application during restart backoff.
         let mut retry = passport_core::health::Retry::default();
@@ -153,32 +200,57 @@ pub mod stream {
                 .as_millis()
         };
         loop {
+            if work(None) != Control::Active {
+                continue;
+            }
+            clocks_enable(true);
             tb.fill(0);
             let start = now();
+            let mut slept = false;
             match rx.read_dma_circular(rb) {
                 Ok(rx) => match tx.write_dma_circular(tb) {
-                    Ok(tx) => work(Some(&mut Audio {
-                        rx,
-                        tx,
-                        scratch: [0; RING],
-                    })),
+                    Ok(tx) => {
+                        let mut audio = Audio {
+                            rx,
+                            tx,
+                            scratch: [0; RING],
+                        };
+                        loop {
+                            match work(Some(&mut audio)) {
+                                Control::Active => (),
+                                Control::Sleep => {
+                                    slept = true;
+                                    break;
+                                }
+                                Control::Restart => break,
+                            }
+                        }
+                    }
                     Err(e) => esp_println::println!("audio tx start {:?}", e),
                 },
                 Err(e) => esp_println::println!("audio rx start {:?}", e),
+            }
+            clocks_enable(false);
+            if slept {
+                retry.success();
+                continue;
             }
             if now() - start > 5000 {
                 retry.success();
             }
             retry.failed(now());
             while !retry.ready(now()) {
-                work(None);
+                if work(None) == Control::Sleep {
+                    retry.success();
+                    break;
+                }
             }
         }
     }
     /// Async twin of [`run`] for the BLE runtime. `work` performs one
-    /// synchronous service pass and reports whether to keep going; pacing
-    /// happens here so no borrow spans an await and the audio drivers never
-    /// leave this frame.
+    /// synchronous service pass and reports whether to stay active, sleep, or
+    /// restart DMA; pacing happens here so no borrow spans an await and the
+    /// audio drivers never leave this frame.
     pub async fn drive<F>(
         port: I2S0<'static>,
         dma: DMA_CH0<'static>,
@@ -186,7 +258,7 @@ pub mod stream {
         mut work: F,
     ) -> !
     where
-        F: FnMut(Option<&mut Audio<'_>>) -> bool,
+        F: FnMut(Option<&mut Audio<'_>>) -> Control,
     {
         let (rb, rd, tb, td) = esp_hal::dma_circular_buffers!(RING);
         let i2s = I2s::new(
@@ -207,6 +279,7 @@ pub mod stream {
             .build(td);
         let mut rx = i2s.i2s_rx.with_din(din).build(rd);
         share_clocks();
+        clocks_enable(false);
         let mut retry = passport_core::health::Retry::default();
         let now = || {
             esp_hal::time::Instant::now()
@@ -214,8 +287,14 @@ pub mod stream {
                 .as_millis()
         };
         loop {
+            if work(None) != Control::Active {
+                embassy_time::Timer::after_millis(1).await;
+                continue;
+            }
+            clocks_enable(true);
             tb.fill(0);
             let start = now();
+            let mut slept = false;
             match rx.read_dma_circular(rb) {
                 Ok(rx) => match tx.write_dma_circular(tb) {
                     Ok(tx) => {
@@ -224,21 +303,38 @@ pub mod stream {
                             tx,
                             scratch: [0; RING],
                         };
-                        while work(Some(&mut audio)) {
-                            embassy_time::Timer::after_millis(1).await;
+                        loop {
+                            match work(Some(&mut audio)) {
+                                Control::Active => embassy_time::Timer::after_millis(1).await,
+                                Control::Sleep => {
+                                    slept = true;
+                                    break;
+                                }
+                                Control::Restart => break,
+                            }
                         }
                     }
                     Err(e) => esp_println::println!("audio tx start {:?}", e),
                 },
                 Err(e) => esp_println::println!("audio rx start {:?}", e),
             }
+            clocks_enable(false);
+            if slept {
+                retry.success();
+                embassy_time::Timer::after_millis(1).await;
+                continue;
+            }
             if now() - start > 5000 {
                 retry.success();
             }
             retry.failed(now());
             while !retry.ready(now()) {
-                work(None);
+                let control = work(None);
                 embassy_time::Timer::after_millis(5).await;
+                if control == Control::Sleep {
+                    retry.success();
+                    break;
+                }
             }
         }
     }

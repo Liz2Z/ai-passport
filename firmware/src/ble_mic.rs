@@ -18,6 +18,7 @@ use crate::{
     ble_keyboard::{DeviceInformationService, KeyboardService},
     bonding::BondStore,
     mic::{LinkState, MicLink},
+    modes::DeviceSettings,
 };
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -94,6 +95,15 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
         }
     };
     link.mouse.set_config(saved_mouse);
+    let saved_settings = match bonds.load_device_settings() {
+        Ok(Some(bytes)) => DeviceSettings::from_bytes(&bytes).unwrap_or_default(),
+        Ok(None) => DeviceSettings::DEFAULT,
+        Err(e) => {
+            println!("device settings load failed {:?}", e);
+            DeviceSettings::DEFAULT
+        }
+    };
+    link.set_loaded_settings(saved_settings);
     let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
     // The BLE controller enables the hardware entropy source before this call.
@@ -149,6 +159,7 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
 
     let serve = async {
         loop {
+            flush_settings(&mut bonds, link);
             link.reset_session();
             let acceptor = match peripheral
                 .advertise(
@@ -167,10 +178,14 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                     continue;
                 }
             };
-            let conn = match acceptor.accept().await {
-                Ok(conn) => conn,
-                Err(e) => {
+            let conn = match select(acceptor.accept(), wait_settings_save(link)).await {
+                Either::First(Ok(conn)) => conn,
+                Either::First(Err(e)) => {
                     println!("accept error {:?}", e);
+                    continue;
+                }
+                Either::Second(()) => {
+                    flush_settings(&mut bonds, link);
                     continue;
                 }
             };
@@ -356,6 +371,7 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
                     }
                     Either::First(_) => {}
                     Either::Second(_) => {
+                        flush_settings(&mut bonds, link);
                         if confirm_pending && link.keyboard.take_confirmation() {
                             if conn.pass_key_confirm().is_err() {
                                 break 'session;
@@ -522,5 +538,25 @@ pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link:
     }
     loop {
         embassy_time::Timer::after_millis(1000).await;
+    }
+}
+
+fn flush_settings(bonds: &mut BondStore, link: &MicLink) {
+    if let Some(settings) = link.take_settings_save() {
+        let bytes = settings.to_bytes();
+        if let Err(e) = bonds.save_device_settings(&bytes) {
+            println!("device settings save failed {:?}", e);
+        } else {
+            println!(
+                "device settings saved light={} sleep={}s",
+                settings.brightness, settings.sleep_secs
+            );
+        }
+    }
+}
+
+async fn wait_settings_save(link: &MicLink) {
+    while !link.has_settings_save() {
+        embassy_time::Timer::after_millis(200).await;
     }
 }

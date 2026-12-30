@@ -1,7 +1,7 @@
 use crate::{
     air_mouse::Status as MouseStatus,
     mic::LinkState,
-    modes::{MicNotice, Mode},
+    modes::{DeviceSettings, MicNotice, Mode, SettingsItem, SettingsState, VoicePhase},
 };
 use core::fmt::Write as _;
 use embedded_graphics::{
@@ -118,42 +118,40 @@ impl View {
     }
 }
 
-/// Screen for the BLE microphone app.
+/// Screen for the BLE microphone & air-mouse product app.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MicView {
     pub mode: Mode,
+    pub settings: DeviceSettings,
+    pub settings_ui: Option<SettingsState>,
     pub notice: Option<MicNotice>,
+    pub voice: VoicePhase,
     pub battery: Option<BatteryReading>,
     pub keyboard: bool,
     pub mouse: MouseStatus,
     pub pairing_code: Option<u32>,
-    pub light: u8,
     pub audio: bool,
-    pub level: u8,
     pub state: LinkState,
     pub armed: bool,
     pub subscribed: bool,
-    pub seq: u16,
-    pub dropped: u32,
     pub key: Option<Key>,
 }
 impl Default for MicView {
     fn default() -> Self {
         Self {
-            mode: Mode::Hardware,
+            mode: Mode::Skydive,
+            settings: DeviceSettings::DEFAULT,
+            settings_ui: None,
             notice: None,
+            voice: VoicePhase::Idle,
             battery: None,
             keyboard: false,
             mouse: MouseStatus::NoHost,
             pairing_code: None,
-            light: 40,
             audio: false,
-            level: 0,
             state: LinkState::Advertising,
             armed: false,
             subscribed: false,
-            seq: 0,
-            dropped: 0,
             key: None,
         }
     }
@@ -161,14 +159,16 @@ impl Default for MicView {
 impl MicView {
     pub fn draw(self, t: &mut Tile) {
         let _ = t.clear(BG);
-        text(t, 16, 15, "AI Passport", Color::WHITE, true);
-        let mode_name = match self.mode {
-            Mode::Hardware => "HW 1/4",
-            Mode::Microphone => "MIC 2/4",
-            Mode::VoiceInput => "VOICE 3/4",
-            Mode::AirMouse => "MOUSE 4/4",
+        let title = if self.settings_ui.is_some() {
+            "SETTINGS"
+        } else {
+            match self.mode {
+                Mode::Skydive => "SKYDIVE",
+                Mode::Autonomous => "AUTO",
+            }
         };
-        text(t, 147, 19, mode_name, MINT, false);
+        text(t, 16, 15, title, Color::WHITE, true);
+        self.draw_battery_badge(t);
         for (x, c) in [(16, Color::RED), (86, Color::GREEN), (156, Color::BLUE)] {
             rect(t, x, 46, 68, 3, c);
         }
@@ -181,21 +181,46 @@ impl MicView {
             text(t, 16, 185, "If it matches, press OK", MINT, false);
             return;
         }
-        match self.mode {
-            Mode::Hardware => {
-                self.draw_hardware(t);
-                return;
-            }
-            Mode::Microphone => {
-                self.draw_mic_notice(t);
-                return;
-            }
-            Mode::AirMouse => {
-                self.draw_mouse(t);
-                return;
-            }
-            Mode::VoiceInput => (),
+        if let Some(state) = self.settings_ui {
+            self.draw_settings(t, state);
+            return;
         }
+        match self.mode {
+            Mode::Skydive => self.draw_skydive(t),
+            Mode::Autonomous => self.draw_autonomous(t),
+        }
+    }
+
+    fn draw_battery_badge(self, t: &mut Tile) {
+        let mut badge = heapless::String::<10>::new();
+        let color = if let Some(b) = self.battery {
+            let _ = write!(badge, "BAT {}%", b.percent);
+            if b.percent < 20 { GOLD } else { MINT }
+        } else {
+            let _ = write!(badge, "BAT --%");
+            GOLD
+        };
+        let x = 224 - badge.len() as i32 * 7;
+        text(t, x, 19, &badge, color, false);
+    }
+
+    fn draw_key_bar(self, t: &mut Tile, labels: [(Key, &str); 3]) {
+        for (i, (key, name)) in labels.iter().enumerate() {
+            let x = 16 + i as i32 * 71;
+            let on = self.key == Some(*key);
+            rect(t, x, 278, 66, 28, if on { MINT } else { LINE });
+            text(
+                t,
+                x + 33 - name.len() as i32 * 7 / 2,
+                285,
+                name,
+                if on { BG } else { Color::WHITE },
+                false,
+            );
+        }
+    }
+
+    fn draw_skydive(self, t: &mut Tile) {
         text(t, 16, 66, "KEYBOARD", SOFT, false);
         text(
             t,
@@ -205,97 +230,175 @@ impl MicView {
             if self.keyboard { MINT } else { GOLD },
             false,
         );
-        text(t, 16, 103, "MAC VOICE INPUT", Color::WHITE, true);
-        text(t, 16, 139, "UP     F13 / Mac shortcut", SOFT, false);
-        text(t, 16, 162, "DOWN   F14 / Mac shortcut", SOFT, false);
-        text(t, 16, 185, "OK     Return / Enter", MINT, false);
-        text(t, 16, 216, "Audio: Mac selected input", SOFT, false);
-        for (i, (key, name)) in [(Key::Up, "F13"), (Key::Down, "F14"), (Key::Ok, "ENTER")]
-            .iter()
-            .enumerate()
-        {
-            let x = 16 + i as i32 * 71;
-            let on = self.key == Some(*key);
-            rect(t, x, 252, 66, 28, if on { MINT } else { LINE });
-            text(
-                t,
-                x + 33 - name.len() as i32 * 7 / 2,
-                259,
-                name,
-                if on { BG } else { Color::WHITE },
-                false,
-            );
-        }
-        text(t, 16, 287, "UP/DOWN Macro   OK Enter", SOFT, false);
-        text(t, 16, 305, "HOLD OK: next mode", SOFT, false);
+        let (mic_tag, mic_tag_color, banner, banner_color) = match self.notice {
+            Some(MicNotice::NoReceiver) => ("NO RECV", GOLD, "NO RECEIVER", GOLD),
+            Some(MicNotice::AudioOffline) => ("OFFLINE", GOLD, "MIC OFFLINE", GOLD),
+            _ if self.armed && self.state == LinkState::Streaming && self.audio => {
+                ("LIVE", MINT, "MIC ON", MINT)
+            }
+            _ if self.armed => ("WAKING", GOLD, "STARTING...", GOLD),
+            _ if !self.audio => ("OFFLINE", GOLD, "MIC OFFLINE", GOLD),
+            _ => ("SLEEP", SOFT, "MIC SLEEP", Color::WHITE),
+        };
+        text(t, 16, 92, "MICROPHONE", SOFT, false);
+        text(t, 150, 92, mic_tag, mic_tag_color, false);
+        text(t, 16, 126, banner, banner_color, true);
+        rect(t, 16, 162, 208, 1, LINE);
+        text(t, 16, 178, "UP     F13 / Skydive", Color::WHITE, false);
+        text(t, 16, 202, "DOWN   Mic on / sleep", MINT, false);
+        text(t, 16, 226, "2xOK   Autonomous mode", SOFT, false);
+        text(t, 16, 248, "Hold OK 2s   Settings", SOFT, false);
+        self.draw_key_bar(
+            t,
+            [(Key::Up, "F13"), (Key::Down, "MIC"), (Key::Ok, "2xMODE")],
+        );
     }
 
-    fn draw_mouse(self, t: &mut Tile) {
-        let (label, color) = match self.mouse {
+    fn draw_autonomous(self, t: &mut Tile) {
+        let (mouse_label, mouse_color) = match self.mouse {
             MouseStatus::NoHost => ("NO MOUSE LINK", GOLD),
             MouseStatus::NoSensor => ("IMU OFFLINE", GOLD),
             MouseStatus::Paused => ("PAUSED", GOLD),
-            MouseStatus::Calibrating => ("HOLD STILL 1 SEC", GOLD),
+            MouseStatus::Calibrating => ("HOLD STILL 1S", GOLD),
             MouseStatus::Tracking => ("TRACKING", MINT),
         };
-        text(t, 16, 72, "AIR MOUSE", Color::WHITE, true);
-        text(t, 16, 110, label, color, false);
-        text(t, 16, 151, "Screen up, top forward", SOFT, false);
-        text(t, 16, 174, "Turn left/right, tilt up/down", SOFT, false);
-        text(t, 16, 211, "UP     Left click", SOFT, false);
-        text(t, 16, 234, "DOWN   Right click", SOFT, false);
-        text(t, 16, 266, "OK     Pause / resume", MINT, false);
-        text(t, 16, 302, "HOLD OK: next mode", SOFT, false);
-    }
+        text(t, 16, 64, "MOUSE", SOFT, false);
+        text(t, 92, 64, mouse_label, mouse_color, false);
 
-    fn draw_hardware(self, t: &mut Tile) {
-        text(t, 16, 66, "BATTERY", SOFT, false);
-        if let Some(battery) = self.battery {
-            let mut value = heapless::String::<16>::new();
-            let _ = write!(value, "{}%", battery.percent);
-            text(t, 16, 94, &value, Color::WHITE, true);
-            rect(t, 16, 124, 208, 10, LINE);
-            rect(t, 16, 124, u32::from(battery.percent) * 208 / 100, 10, MINT);
-            value.clear();
-            let _ = write!(value, "{} mV", battery.millivolts);
-            text(t, 16, 150, &value, SOFT, false);
-        } else {
-            text(t, 16, 100, "UNAVAILABLE", GOLD, true);
-            text(t, 16, 135, "Waiting for fuel gauge", SOFT, false);
-        }
-        text(t, 16, 193, "SCREEN BRIGHTNESS", SOFT, false);
-        let mut light = heapless::String::<8>::new();
-        let _ = write!(light, "{}%", self.light);
-        text(t, 174, 193, &light, MINT, false);
-        rect(t, 16, 221, 208, 8, LINE);
-        rect(t, 16, 221, u32::from(self.light) * 208 / 100, 8, MINT);
-        text(
-            t,
-            16,
-            252,
-            "UP: brighter  DOWN: dimmer",
-            Color::WHITE,
-            false,
-        );
-        text(t, 16, 277, "Microphone is muted", SOFT, false);
-        text(t, 16, 302, "HOLD OK: next mode", SOFT, false);
-    }
-
-    fn draw_mic_notice(self, t: &mut Tile) {
-        let (label, color) = match self.notice {
-            Some(MicNotice::Enabled) if !self.armed => ("MIC OFF", GOLD),
-            Some(MicNotice::Enabled) if self.state == LinkState::Streaming && self.audio => {
-                ("MIC ON", MINT)
-            }
-            Some(MicNotice::Enabled) => ("STARTING...", GOLD),
-            Some(MicNotice::Disabled) => ("MIC OFF", GOLD),
+        let (voice_label, voice_color) = match self.notice {
             Some(MicNotice::NoReceiver) => ("NO RECEIVER", GOLD),
             Some(MicNotice::AudioOffline) => ("MIC OFFLINE", GOLD),
-            None => return,
+            Some(MicNotice::NoKeyboard) => ("NO KEYBOARD", GOLD),
+            _ => match self.voice {
+                VoicePhase::Starting => ("STARTING...", GOLD),
+                VoicePhase::Active => ("DICTATING", MINT),
+                VoicePhase::Stopping => ("FINISHING...", GOLD),
+                VoicePhase::Idle => ("MIC SLEEP", SOFT),
+            },
         };
-        text(t, 120 - label.len() as i32 * 5, 125, label, color, true);
-        text(t, 16, 178, "Screen off after 2 seconds", SOFT, false);
-        text(t, 16, 277, "OK: microphone on / off", SOFT, false);
-        text(t, 16, 302, "HOLD OK: next mode", SOFT, false);
+        text(t, 16, 90, "VOICE", SOFT, false);
+        text(t, 92, 90, voice_label, voice_color, false);
+        rect(t, 16, 116, 208, 1, LINE);
+        text(t, 16, 130, "UP     Left click", Color::WHITE, false);
+        text(t, 16, 152, "2xUP   Pause / resume", SOFT, false);
+        text(t, 16, 176, "DOWN   F14 + Mic toggle", MINT, false);
+        text(t, 16, 200, "OK     Return / Enter", Color::WHITE, false);
+        text(t, 16, 224, "2xOK   Skydive mode", SOFT, false);
+        text(t, 16, 246, "Hold OK 2s   Settings", SOFT, false);
+        self.draw_key_bar(
+            t,
+            [(Key::Up, "CLICK"), (Key::Down, "F14+M"), (Key::Ok, "ENTER")],
+        );
+    }
+
+    fn draw_settings(self, t: &mut Tile, state: SettingsState) {
+        text(t, 16, 62, "BATTERY", SOFT, false);
+        if let Some(battery) = self.battery {
+            let mut pct = heapless::String::<8>::new();
+            let _ = write!(pct, "{}%", battery.percent);
+            text(t, 16, 82, &pct, Color::WHITE, true);
+            let mut mv = heapless::String::<12>::new();
+            let _ = write!(mv, "{} mV", battery.millivolts);
+            text(t, 92, 87, &mv, SOFT, false);
+            rect(t, 16, 110, 208, 8, LINE);
+            rect(
+                t,
+                16,
+                110,
+                u32::from(battery.percent) * 208 / 100,
+                8,
+                if battery.percent < 20 { GOLD } else { MINT },
+            );
+        } else {
+            text(t, 16, 84, "UNAVAILABLE", GOLD, true);
+        }
+        rect(t, 16, 130, 208, 1, LINE);
+
+        let bright_sel = state.selected == SettingsItem::Brightness;
+        let bright_edit = bright_sel && state.editing;
+        if bright_sel {
+            rect(t, 12, 142, 216, 48, LINE);
+        }
+        text(
+            t,
+            20,
+            150,
+            "BRIGHTNESS",
+            if bright_sel { Color::WHITE } else { SOFT },
+            false,
+        );
+        let mut light = heapless::String::<12>::new();
+        if bright_edit {
+            let _ = write!(light, "[{}%]", self.settings.brightness);
+        } else {
+            let _ = write!(light, "{}%", self.settings.brightness);
+        }
+        text(
+            t,
+            220 - light.len() as i32 * 7,
+            150,
+            &light,
+            if bright_edit {
+                GOLD
+            } else if bright_sel {
+                MINT
+            } else {
+                Color::WHITE
+            },
+            false,
+        );
+        rect(t, 20, 174, 200, 6, BG);
+        rect(
+            t,
+            20,
+            174,
+            u32::from(self.settings.brightness) * 200 / 100,
+            6,
+            if bright_edit { GOLD } else { MINT },
+        );
+
+        let sleep_sel = state.selected == SettingsItem::AutoSleep;
+        let sleep_edit = sleep_sel && state.editing;
+        if sleep_sel {
+            rect(t, 12, 200, 216, 40, LINE);
+        }
+        text(
+            t,
+            20,
+            213,
+            "AUTO SLEEP",
+            if sleep_sel { Color::WHITE } else { SOFT },
+            false,
+        );
+        let mut sleep = heapless::String::<12>::new();
+        if sleep_edit {
+            let _ = write!(sleep, "[{}s]", self.settings.sleep_secs);
+        } else {
+            let _ = write!(sleep, "{}s", self.settings.sleep_secs);
+        }
+        text(
+            t,
+            220 - sleep.len() as i32 * 7,
+            213,
+            &sleep,
+            if sleep_edit {
+                GOLD
+            } else if sleep_sel {
+                MINT
+            } else {
+                Color::WHITE
+            },
+            false,
+        );
+
+        rect(t, 16, 252, 208, 1, LINE);
+        if state.editing {
+            text(t, 16, 264, "UP/DN  Adjust value", GOLD, false);
+            text(t, 16, 284, "OK     Confirm & save", MINT, false);
+        } else {
+            text(t, 16, 264, "UP/DN  Select setting", Color::WHITE, false);
+            text(t, 16, 284, "OK     Edit value", MINT, false);
+        }
+        text(t, 16, 304, "Hold OK 2s: Exit (20s auto)", SOFT, false);
     }
 }

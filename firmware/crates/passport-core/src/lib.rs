@@ -49,6 +49,10 @@ pub trait Application {
     fn volume(&self) -> u8 {
         0
     }
+    /// Return false to put the audio codec and I2S clocks into hardware sleep.
+    fn audio_active(&self) -> bool {
+        true
+    }
     fn begin_frame(&mut self) -> bool;
     fn draw(&self, tile: &mut Tile);
 }

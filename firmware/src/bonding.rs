@@ -11,6 +11,7 @@ use trouble_host::{
 const NAMESPACE: Key = Key::from_array(b"passport_hid");
 const BOND: Key = Key::from_array(b"bond");
 const MOUSE_CONFIG: Key = Key::from_array(b"mouse_cfg");
+const UI_CONFIG: Key = Key::from_array(b"ui_cfg");
 
 pub struct BondStore(Nvs<FlashStorage<'static>>);
 
@@ -86,5 +87,18 @@ impl BondStore {
 
     pub fn save_mouse_config(&mut self, bytes: &[u8; 16]) -> Result<(), Error> {
         self.0.set(&NAMESPACE, &MOUSE_CONFIG, bytes.as_slice())
+    }
+
+    pub fn load_device_settings(&mut self) -> Result<Option<[u8; 4]>, Error> {
+        let bytes: Vec<u8> = match self.0.get(&NAMESPACE, &UI_CONFIG) {
+            Ok(bytes) => bytes,
+            Err(Error::NamespaceNotFound | Error::KeyNotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(bytes.as_slice().try_into().ok())
+    }
+
+    pub fn save_device_settings(&mut self, bytes: &[u8; 4]) -> Result<(), Error> {
+        self.0.set(&NAMESPACE, &UI_CONFIG, bytes.as_slice())
     }
 }
