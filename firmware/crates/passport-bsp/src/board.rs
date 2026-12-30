@@ -283,7 +283,7 @@ pub fn run(p: Peripherals, mut app: impl Application) -> ! {
 pub async fn run_ble<A, T>(p: Peripherals, mut app: A, transport: T) -> !
 where
     A: Application,
-    T: AsyncFnOnce(ble::Connector<'_>),
+    T: AsyncFnOnce(ble::Connector<'_>, ble::FlashStorage<'static>),
 {
     // Radio scheduler and BLE controller.
     let timg0 = TimerGroup::new(p.TIMG0);
@@ -325,7 +325,8 @@ where
         audio::stream::drive(p.I2S0, p.DMA_CH0, pins, |stream| rt.poll(&mut app, stream));
     // Neither side completes while the device is alive; park on the odd
     // chance one does.
-    embassy_futures::select::select(audio_fut, transport(connector)).await;
+    let flash = ble::FlashStorage::new(p.FLASH);
+    embassy_futures::select::select(audio_fut, transport(connector, flash)).await;
     loop {
         embassy_time::Timer::after_millis(1000).await;
     }

@@ -24,7 +24,8 @@ just ci
 | `just check` | 格式、主机与目标 Clippy、单元测试、模拟器和 C3 编译 |
 | `just image` | 生成合并镜像 [passport.bin](firmware/target/passport.bin) 和 [校验报告](firmware/target/passport.json) |
 | `just ci` | 完整检查、打包和镜像校验，供本地及 [GitHub Actions](.github/workflows/firmware.yml) 调用 |
-| `just mic-receiver` | 运行 Mac 端 BLE 麦克风接收端（需先创建 `.local/mic-venv`，见 scripts/mic/README.md） |
+| `just mic-receiver` | 从 Mac 接收端源码启动前台开发模式（使用 uv） |
+| `just macos-app` | 构建独立 Mac 应用及安装分发包，见 [电脑端说明](host/macos/README.md) |
 
 ## 代码导航
 
@@ -55,12 +56,26 @@ just ci
 默认固件把设备变成自定义 BLE 麦克风：广播 `Passport Mic`，Mac 接收端连接并订阅音频特征后，在设备上按 OK 开麦（屏幕 ON AIR），再按 OK 静音；断线或退订后一切复位，必须重新订阅并按 OK 才会再出声。音频 16 kHz IMA-ADPCM、20 ms 独立帧带序号，经重采样写入 BlackHole 2ch 供任意应用选作系统麦克风。
 
 ```sh
-python3 -m venv .local/mic-venv
-.local/mic-venv/bin/pip install bleak sounddevice numpy
-.local/mic-venv/bin/python scripts/mic/receiver.py   # --list 先看设备
+"$HOME/Applications/AI Passport.app/Contents/MacOS/AI Passport" service status
 ```
 
-限制：BLE 链路未加密；吞吐不足时设备端主动丢帧保持实时，接收端补静音。详见 [scripts/mic/README.md](scripts/mic/README.md)。设备尚未刷写验证，见验收清单。
+Mac 接收端是项目源码的一部分，位于 [`host/macos`](host/macos/README.md)。分发包自带运行环境；安装后由菜单栏应用和登录服务持续运行，断线自动重连，无需手工启动开发脚本。
+
+麦克风与蓝牙键盘共用同一条配对加密连接。吞吐不足时设备端主动丢帧保持实时，接收端补静音。详见 [Mac 接收端说明](host/macos/README.md)。本机已验证刷入启动、蓝牙配对、接收到真实音频，以及宏键唤起 Skydive；断电重连和分发包跨电脑安装仍需验证。
+
+## Mac 自定义宏按钮
+
+固件同时提供蓝牙 HID 键盘：**UP 发送 F13，DOWN 发送 F14，OK 保留开麦/静音**。
+每次按下只发送一次完整的按下和松开，长按不会反复执行宏。具体动作在 Mac 上配置，换动作无需重新刷机。
+
+1. 在 Mac「系统设置 → 蓝牙」连接 `Passport Mic`。设备显示六位配对码时，核对 Mac 上的数字，按设备 OK 确认；若 Mac 要求输入设备显示的数字，则在 Mac 键盘输入并确认。
+2. 在「系统设置 → 键盘 → 键盘快捷键」选择要修改的动作，双击当前快捷键，再按设备 UP 或 DOWN，录入 F13 或 F14。支持录入快捷键的应用也可直接这样绑定。参见 [Apple 的设置说明](https://support.apple.com/en-nz/guide/mac-help/mchlp2262/27/mac/27)。
+3. 要把按键映射成另一组组合键或复杂宏，可在 Mac 的按键映射工具中将 F13、F14 设为触发键。系统快捷键设置只能修改它所列出的动作，并非任意组合键转换器。
+4. 只使用宏按钮时无需启动 Mac 接收端。使用麦克风时确保菜单栏 Passport 正在接收，并在设备上按 OK 开麦。
+
+设备使用稳定的蓝牙地址，在现有 NVS 分区保存最近一台 Mac 的配对信息。更换电脑或重新配对时，在 Mac 蓝牙设置中忽略旧设备后再连接。
+接收程序会优先寻找已被 Mac 蓝牙键盘驱动连接的 Passport，再进行广播扫描；多台设备时用 `--list` 查看 UUID，并用 `--device UUID` 指定。
+Mac 按键映射已由用户实测确认；重启重连、长时间同时使用音频和宏键仍需验收。
 
 ## NFC
 

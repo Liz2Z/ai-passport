@@ -1,5 +1,8 @@
 /firmware/target/
 .local/
+/host/macos/.venv/
+/host/macos/src/*.egg-info/
+/dist/
 __pycache__/
 .DS_Store
 *.bin

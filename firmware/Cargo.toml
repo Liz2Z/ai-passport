@@ -38,12 +38,14 @@ trouble-host = { version = "=0.5.1", default-features = false, features = [
     "gatt",
     "peripheral",
     "derive",
+    "security",
     "default-packet-pool",
     "default-packet-pool-mtu-251",
     "default-packet-pool-size-16",
 ] }
 esp-rtos = { version = "=0.2.0", features = ["embassy", "esp-radio", "esp32c3"] }
 passport-bsp = { path = "crates/passport-bsp" }
+esp-nvs = { version = "=0.6.3", features = ["esp32c3"] }
 
 [profile.release]
 opt-level = "s"

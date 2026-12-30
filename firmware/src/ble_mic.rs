@@ -13,23 +13,29 @@
 //! UUID family: service `8c1f0001-2a0c-4d9a-bc7f-a1b2c3d4e5f0`, audio
 //! `8c1f0002-…`, control `8c1f0003-…`, status `8c1f0004-…`. The receiver
 //! matches the canonical form, so it tolerates either byte order.
-use crate::mic::{LinkState, MicLink};
+use crate::{
+    ble_keyboard::{DeviceInformationService, KeyboardService},
+    bonding::BondStore,
+    mic::{LinkState, MicLink},
+};
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use esp_println::println;
-use passport_bsp::ble::Connector;
+use passport_bsp::ble::{Connector, FlashStorage};
 use passport_core::adpcm;
 use trouble_host::prelude::*;
 
 const CONNECTIONS_MAX: usize = 1;
-const L2CAP_CHANNELS_MAX: usize = 2;
+const L2CAP_CHANNELS_MAX: usize = 3; // ATT, signaling and security manager
 /// Advertised device name; the Mac receiver scans for it.
 pub const NAME: &str = "Passport Mic";
 
-#[gatt_server(connections_max = CONNECTIONS_MAX, mutex_type = NoopRawMutex, attribute_table_size = 32)]
+#[gatt_server(connections_max = CONNECTIONS_MAX, mutex_type = NoopRawMutex, attribute_table_size = 64)]
 struct MicServer {
     #[gatt_service(uuid = "8c1f0001-2a0c-4d9a-bc7f-a1b2c3d4e5f0")]
     mic: MicService,
+    keyboard: KeyboardService,
+    _information: DeviceInformationService,
 }
 
 #[gatt_service(uuid = "8c1f0001-2a0c-4d9a-bc7f-a1b2c3d4e5f0")]
@@ -67,12 +73,27 @@ type Hci<'d> = ExternalController<Connector<'d>, 10>;
 
 /// Product transport entry: host stack, GATT table, advertise/session loop.
 /// Drives the HCI runner alongside the session; never returns.
-pub async fn serve(connector: Connector<'_>, link: &MicLink) -> ! {
+pub async fn serve(connector: Connector<'_>, flash: FlashStorage<'static>, link: &MicLink) -> ! {
     let hci: Hci = ExternalController::new(connector);
-    let address = passport_bsp::ble::random_static_address();
+    let address = passport_bsp::ble::identity_address();
+    let mut bonds = BondStore::new(flash).expect("NVS bond storage");
+    let (mut saved_bond, mut saved_notifications) = match bonds.load().expect("NVS bond load") {
+        Some((bond, notifications)) => (Some(bond), notifications),
+        None => (None, 0),
+    };
     let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
-    let stack = trouble_host::new(hci, &mut resources).set_random_address(Address::random(address));
+    // The BLE controller enables the hardware entropy source before this call.
+    let mut rng = esp_hal::rng::Trng::try_new().expect("BLE entropy source");
+    let stack = trouble_host::new(hci, &mut resources)
+        .set_random_address(Address::random(address))
+        .set_random_generator_seed(&mut rng)
+        .set_io_capabilities(IoCapabilities::DisplayYesNo);
+    if let Some(bond) = &saved_bond {
+        stack
+            .add_bond_information(bond.clone())
+            .expect("restore Mac bond");
+    }
     let Host {
         mut peripheral,
         mut runner,
@@ -80,7 +101,7 @@ pub async fn serve(connector: Connector<'_>, link: &MicLink) -> ! {
     } = stack.build();
     let server = MicServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
         name: NAME,
-        appearance: &appearance::UNKNOWN,
+        appearance: &appearance::human_interface_device::KEYBOARD,
     }))
     .expect("gatt table");
 
@@ -94,6 +115,12 @@ pub async fn serve(connector: Connector<'_>, link: &MicLink) -> ! {
     let adv_len = AdStructure::encode_slice(
         &[
             AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+            AdStructure::ServiceUuids16(&[[0x12, 0x18]]),
+            // GAP Appearance AD type: HID keyboard, little endian.
+            AdStructure::Unknown {
+                ty: 0x19,
+                data: &[0xc1, 0x03],
+            },
             AdStructure::ServiceUuids128(&[SERVICE_UUID_LE]),
         ],
         &mut adv,
@@ -133,6 +160,11 @@ pub async fn serve(connector: Connector<'_>, link: &MicLink) -> ! {
                     continue;
                 }
             };
+            conn.set_bondable(true).expect("bondable connection");
+            if let Err(e) = conn.request_security() {
+                println!("security request failed {:?}", e);
+                continue;
+            }
             let conn = match conn.with_attribute_server(&server) {
                 Ok(conn) => conn,
                 Err(e) => {
@@ -160,17 +192,81 @@ pub async fn serve(connector: Connector<'_>, link: &MicLink) -> ! {
             link.set_link_state(LinkState::Connected);
             let mut last_status = [u8::MAX; 8];
             let mut mtu_warned = false;
+            let mut report_subscribed = false;
+            let mut boot_subscribed = false;
+            let mut boot_protocol = false;
+            let mut suspended = false;
+            let mut confirm_pending = false;
+            let mut restored_notifications = false;
+            let mut subscription_written = false;
+            let mut next_key_report = embassy_time::Instant::now();
+            let _ = server.set(&server.keyboard.protocol, &1);
+            let _ = server.set(&server.keyboard.input, &[0; 8]);
+            let _ = server.set(&server.keyboard.boot_input, &[0; 8]);
             'session: loop {
                 let pump = embassy_time::Timer::after_millis(4);
                 match select(conn.next(), pump).await {
                     Either::First(GattConnectionEvent::Disconnected { reason }) => {
+                        link.reset_session();
                         println!("ble disconnected {:?}", reason);
+                        break 'session;
+                    }
+                    Either::First(GattConnectionEvent::PassKeyConfirm(code)) => {
+                        confirm_pending = true;
+                        link.keyboard.set_pairing_code(Some(code.value()));
+                    }
+                    Either::First(GattConnectionEvent::PassKeyDisplay(code)) => {
+                        confirm_pending = false;
+                        link.keyboard.set_pairing_code(Some(code.value()));
+                    }
+                    Either::First(GattConnectionEvent::PairingComplete { bond, .. }) => {
+                        link.keyboard.set_pairing_code(None);
+                        confirm_pending = false;
+                        if let Some(bond) = bond.filter(|b| b.is_bonded)
+                            && saved_bond.as_ref() != Some(&bond)
+                        {
+                            let notifications =
+                                u8::from(report_subscribed) | (u8::from(boot_subscribed) << 1);
+                            match bonds.save(&bond, notifications) {
+                                Ok(()) => {
+                                    saved_bond = Some(bond);
+                                    saved_notifications = notifications;
+                                    println!("Mac bond saved");
+                                }
+                                Err(e) => println!("bond save failed {:?}", e),
+                            }
+                        }
+                    }
+                    Either::First(GattConnectionEvent::PairingFailed(_)) => {
+                        // Some stack errors include security data; never print them.
+                        println!("pairing failed; reconnect to retry");
                         break 'session;
                     }
                     Either::First(GattConnectionEvent::Gatt {
                         event: GattEvent::Write(write),
                     }) => {
                         let handle = write.handle();
+                        if Some(handle) == server.keyboard.input.cccd_handle {
+                            subscription_written = true;
+                            report_subscribed = write.data() == [1, 0];
+                            link.keyboard.set_ready(false);
+                        } else if Some(handle) == server.keyboard.boot_input.cccd_handle {
+                            subscription_written = true;
+                            boot_subscribed = write.data() == [1, 0];
+                            link.keyboard.set_ready(false);
+                        } else if handle == server.keyboard.protocol.handle {
+                            if !matches!(write.data(), [0] | [1]) {
+                                if let Ok(reply) = write.reject(AttErrorCode::VALUE_NOT_ALLOWED) {
+                                    reply.send().await;
+                                }
+                                continue;
+                            }
+                            boot_protocol = write.data() == [0];
+                            link.keyboard.set_ready(false);
+                        } else if handle == server.keyboard.control.handle {
+                            suspended = write.data() != [1];
+                            link.keyboard.set_ready(false);
+                        }
                         if Some(handle) == server.mic.audio.cccd_handle {
                             let on = write.data() == [0x01, 0x00].as_slice();
                             link.set_subscribed(on);
@@ -203,6 +299,89 @@ pub async fn serve(connector: Connector<'_>, link: &MicLink) -> ! {
                     }
                     Either::First(_) => {}
                     Either::Second(_) => {
+                        if confirm_pending && link.keyboard.take_confirmation() {
+                            if conn.pass_key_confirm().is_err() {
+                                break 'session;
+                            }
+                            confirm_pending = false;
+                        }
+                        let encrypted = conn.raw().security_level().is_ok_and(|s| s.encrypted());
+                        // Bonded hosts may remember subscriptions and omit CCCD
+                        // writes on reconnect. Restore only for the encrypted,
+                        // recognized peer, and respect any fresh subscription.
+                        if encrypted && !restored_notifications {
+                            restored_notifications = true;
+                            if !subscription_written
+                                && saved_bond.as_ref().is_some_and(|b| {
+                                    b.identity.match_identity(&conn.raw().peer_identity())
+                                })
+                                && let Some(table) = server.get_cccd_table(conn.raw())
+                            {
+                                report_subscribed = saved_notifications & 1 != 0;
+                                boot_subscribed = saved_notifications & 2 != 0;
+                                let mut entries = *table.inner();
+                                for (handle, value) in &mut entries {
+                                    if Some(*handle) == server.keyboard.input.cccd_handle {
+                                        value.set_notify(report_subscribed);
+                                    } else if Some(*handle)
+                                        == server.keyboard.boot_input.cccd_handle
+                                    {
+                                        value.set_notify(boot_subscribed);
+                                    }
+                                }
+                                server.set_cccd_table(conn.raw(), CccdTable::new(entries));
+                            }
+                        }
+                        let notifications =
+                            u8::from(report_subscribed) | (u8::from(boot_subscribed) << 1);
+                        if encrypted
+                            && notifications != saved_notifications
+                            && let Some(bond) = saved_bond
+                                .as_ref()
+                                .filter(|b| b.identity.match_identity(&conn.raw().peer_identity()))
+                        {
+                            match bonds.save(bond, notifications) {
+                                Ok(()) => saved_notifications = notifications,
+                                Err(_) => {
+                                    println!("keyboard subscription save failed");
+                                    break 'session;
+                                }
+                            }
+                        }
+                        link.keyboard.set_ready(
+                            encrypted
+                                && !suspended
+                                && link.keyboard.pairing_code().is_none()
+                                && if boot_protocol {
+                                    boot_subscribed
+                                } else {
+                                    report_subscribed
+                                },
+                        );
+                        // Key reports take priority over audio. Every tap includes
+                        // its release; a stalled notification disconnects instead
+                        // of leaving an uncertain held key on the host.
+                        if link.keyboard.ready()
+                            && embassy_time::Instant::now() >= next_key_report
+                            && let Some(report) = link.keyboard.pop()
+                        {
+                            let input = if boot_protocol {
+                                &server.keyboard.boot_input
+                            } else {
+                                &server.keyboard.input
+                            };
+                            match select(
+                                input.notify(&conn, &report),
+                                embassy_time::Timer::after_millis(100),
+                            )
+                            .await
+                            {
+                                Either::First(Ok(())) => (),
+                                _ => break 'session,
+                            }
+                            next_key_report = embassy_time::Instant::now()
+                                + embassy_time::Duration::from_millis(12);
+                        }
                         let mtu = conn.raw().att_mtu();
                         let mtu_ok = mtu as usize >= adpcm::FRAME_BYTES + 3;
                         if link.subscribed() && !mtu_ok && !mtu_warned {
@@ -213,7 +392,7 @@ pub async fn serve(connector: Connector<'_>, link: &MicLink) -> ! {
                                 adpcm::FRAME_BYTES
                             );
                         }
-                        let streaming = link.subscribed() && link.armed() && mtu_ok;
+                        let streaming = encrypted && link.subscribed() && link.armed() && mtu_ok;
                         link.set_link_state(if streaming {
                             LinkState::Streaming
                         } else {
@@ -228,7 +407,7 @@ pub async fn serve(connector: Connector<'_>, link: &MicLink) -> ! {
                             let mut frame = [0u8; adpcm::FRAME_BYTES];
                             if link.pop_frame(&mut frame) {
                                 let notify = server.mic.audio.notify(&conn, &frame);
-                                match select(notify, embassy_time::Timer::after_millis(500)).await {
+                                match select(notify, embassy_time::Timer::after_millis(8)).await {
                                     Either::First(Ok(())) => (),
                                     Either::First(Err(e)) => {
                                         println!("notify error {:?}", e);

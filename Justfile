@@ -26,4 +26,7 @@ image: firmware
 ci: check image
 
 mic-receiver:
-    .local/mic-venv/bin/python scripts/mic/receiver.py
+    uv run --project host/macos --locked python -m passport_mic --run
+
+macos-app:
+    python3 scripts/ops/build_macos.py

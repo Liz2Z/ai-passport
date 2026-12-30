@@ -10,16 +10,10 @@ The device streams nothing until you press OK on it (arming) while the
 receiver is subscribed. Disconnects and mutes clear all buffered audio;
 missing frames are concealed with silence so drops stay short.
 
-Usage:
-    receiver.py                     scan for "Passport Mic", stream to BlackHole 2ch
-    receiver.py --list              list BLE and audio devices, then exit
-    receiver.py --device ADDR       connect to a specific BLE address
-    receiver.py --output NAME       target a different audio device
-    receiver.py --mute              ask a connected device to stop streaming
+This is a product module. Launch through passport_mic, not this file directly.
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
 import struct
 import subprocess
@@ -162,7 +156,7 @@ def find_output_device(name_substr: str) -> int:
     for idx, dev in enumerate(sd.query_devices()):
         if name_substr.lower() in dev["name"].lower() and dev["max_output_channels"] >= 2:
             return idx
-    raise SystemExit(f"no audio output device matching {name_substr!r} -- try --list")
+    raise RuntimeError(f"no audio output device matching {name_substr!r} -- try --list")
 
 
 def warn_conflicting_service() -> None:
@@ -181,6 +175,15 @@ def warn_conflicting_service() -> None:
 
 
 async def scan_and_pick(address: str | None) -> BLEDevice | str:
+    if sys.platform == "darwin":
+        from .macos import connected_passports
+
+        connected = await connected_passports(SERVICE_UUID, address)
+        if len(connected) > 1:
+            raise RuntimeError("multiple connected Passports; use --list then --device UUID")
+        if connected:
+            print(f"using Mac-known {connected[0].name} at {connected[0].address}")
+            return connected[0]
     if address:
         return address
     print(f"scanning for {DEVICE_NAME} ...")
@@ -193,12 +196,13 @@ async def scan_and_pick(address: str | None) -> BLEDevice | str:
 
     device = await BleakScanner.find_device_by_filter(matches, timeout=20.0)
     if device is None:
-        raise SystemExit("no Passport Mic found -- is it advertising?")
+        raise RuntimeError("no Passport Mic found -- is it powered on and paired?")
     return device
 
 
 class Receiver:
-    def __init__(self, output_name: str, mute_only: bool) -> None:
+    def __init__(self, output_name: str, mute_only: bool, status=lambda message: None) -> None:
+        self.status = status
         self.bridge = AudioBridge()
         # --mute only writes the control characteristic: no audio device.
         self.output_idx = None if mute_only else find_output_device(output_name)
@@ -257,6 +261,7 @@ class Receiver:
         async with BleakClient(device) as client:
             address = client.address
             print(f"connected to {DEVICE_NAME} at {address}")
+            self.status("已连接 · 按 OK 开麦")
             if self.mute_only:
                 await client.write_gatt_char(CONTROL_UUID, b"\x00", response=True)
                 print("requested stop; audio will not resume without OK on the device")
@@ -264,7 +269,7 @@ class Receiver:
             await client.start_notify(AUDIO_UUID, self.on_packet)
             print(
                 "subscribed; press OK on the device to go on air "
-                "(UP/DOWN change backlight; OK again mutes)"
+                "(UP/DOWN send F13/F14; OK again mutes)"
             )
             self.stream = sd.OutputStream(
                 device=self.output_idx,
@@ -300,22 +305,29 @@ class Receiver:
                         f"concealed={self.concealed} overflow={self.bridge.dropped_by_overflow} "
                         f"underruns={self.bridge.underruns}"
                     )
+                    self.status("正在接收麦克风音频" if now - self.last_packet < STALE_AFTER_S else "已连接 · 麦克风静音")
                     self.peak = 0
-            print("device disconnected; exiting")
+            print("device disconnected; reconnecting")
 
 
-async def async_main(args) -> None:
+async def async_main(args, status=lambda message: None) -> None:
     if args.list:
         await list_devices()
         return
     if not args.mute:
         warn_conflicting_service()
     picked = await scan_and_pick(args.device)
-    receiver = Receiver(args.output, mute_only=args.mute)
+    receiver = Receiver(args.output, mute_only=args.mute, status=status)
     await receiver.run(picked)
 
 
 async def list_devices() -> None:
+    if sys.platform == "darwin":
+        from .macos import connected_passports
+
+        print("Passports already connected by macOS:")
+        for device in await connected_passports(SERVICE_UUID):
+            print(f"  {device.address}  {device.name!r}")
     print("BLE devices (5 s scan):")
     devices = await BleakScanner.discover(timeout=5.0)
     for d in sorted(devices, key=lambda d: d.name or ""):
@@ -325,21 +337,3 @@ async def list_devices() -> None:
     for idx, dev in enumerate(sd.query_devices()):
         if dev["max_output_channels"] >= 2:
             print(f"  [{idx}] {dev['name']} ({dev['max_output_channels']}ch)")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--list", action="store_true", help="list devices and exit")
-    parser.add_argument("--device", help="BLE address to connect to")
-    parser.add_argument("--output", default="BlackHole 2ch", help="audio output device name")
-    parser.add_argument("--mute", action="store_true", help="write stop to the control char")
-    args = parser.parse_args()
-
-    try:
-        asyncio.run(async_main(args))
-    except KeyboardInterrupt:
-        print("\nstopped by user")
-
-
-if __name__ == "__main__":
-    main()

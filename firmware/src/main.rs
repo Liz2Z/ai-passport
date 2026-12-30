@@ -18,8 +18,10 @@ async fn main(_spawner: embassy_executor::Spawner) {
     let p =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     let link = ai_passport::mic::MicLink::new();
-    passport_bsp::run(p, ai_passport::MicApp::new(&link), async |connector| {
-        ai_passport::ble_mic::serve(connector, &link).await
-    })
+    passport_bsp::run(
+        p,
+        ai_passport::MicApp::new(&link),
+        async |connector, flash| ai_passport::ble_mic::serve(connector, flash, &link).await,
+    )
     .await
 }

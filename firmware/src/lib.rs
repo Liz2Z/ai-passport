@@ -2,7 +2,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #[cfg(target_os = "none")]
+mod ble_keyboard;
+#[cfg(target_os = "none")]
 pub mod ble_mic;
+#[cfg(target_os = "none")]
+mod bonding;
+pub mod keyboard;
 pub mod mic;
 mod view;
 use mic::MicLink;
@@ -33,6 +38,8 @@ impl<'a> MicApp<'a> {
         self.live.subscribed = self.link.subscribed();
         self.live.seq = self.link.seq();
         self.live.dropped = self.link.dropped();
+        self.live.keyboard = self.link.keyboard.ready();
+        self.live.pairing_code = self.link.keyboard.pairing_code();
     }
 }
 impl Application for MicApp<'_> {
@@ -40,9 +47,15 @@ impl Application for MicApp<'_> {
         match event {
             Event::Key(KeyEvent::Pressed(key)) => {
                 self.live.key = Some(key);
+                if self.link.keyboard.pairing_code().is_some() {
+                    if key == Key::Ok {
+                        self.link.keyboard.confirm_pairing();
+                    }
+                    return;
+                }
                 match key {
-                    Key::Up => self.live.light = (self.live.light + 10).min(100),
-                    Key::Down => self.live.light = self.live.light.saturating_sub(10).max(10),
+                    Key::Up => self.link.keyboard.tap(keyboard::F13),
+                    Key::Down => self.link.keyboard.tap(keyboard::F14),
                     // OK arms or mutes only while the host actually
                     // subscribes, so a late subscription cannot pick up a
                     // key pressed while nobody was listening.

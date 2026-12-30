@@ -26,6 +26,7 @@ pub enum LinkState {
 /// `push_block` drops the oldest frame when full so live audio stays fresh;
 /// the receiver hides the sequence gap.
 pub struct MicLink {
+    pub keyboard: crate::keyboard::KeyboardLink,
     slots: RefCell<[Frame; QUEUE]>,
     head: Cell<usize>,
     tail: Cell<usize>,
@@ -43,6 +44,7 @@ impl Default for MicLink {
 impl MicLink {
     pub const fn new() -> Self {
         Self {
+            keyboard: crate::keyboard::KeyboardLink::new(),
             slots: RefCell::new([[0; FRAME_BYTES]; QUEUE]),
             head: Cell::new(0),
             tail: Cell::new(0),
@@ -113,6 +115,7 @@ impl MicLink {
     }
     /// Drop per-connection decisions. Called when advertising restarts.
     pub fn reset_session(&self) {
+        self.keyboard.reset();
         self.clear_queue();
         self.set_subscribed(false);
         self.set_armed(false);

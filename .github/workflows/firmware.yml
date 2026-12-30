@@ -1,4 +1,4 @@
-name: Firmware
+name: AI Passport
 on: [push, pull_request]
 permissions:
   contents: read
@@ -29,3 +29,63 @@ jobs:
             firmware/target/passport.json
             firmware/target/diagnostics.bmp
             firmware/target/riscv32imc-unknown-none-elf/release/ai-passport
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Build standalone companion application
+        run: python3 scripts/ops/build_macos.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: passport-macos-${{ matrix.runner }}-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.json
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release versions
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          tag = os.environ['TAG'].removeprefix('v')
+          firmware = tomllib.loads(Path('firmware/Cargo.toml').read_text())['workspace']['package']['version']
+          macos = tomllib.loads(Path('host/macos/pyproject.toml').read_text())['project']['version']
+          if not tag == firmware == macos:
+              raise SystemExit(f'Version mismatch: tag={tag}, firmware={firmware}, macos={macos}')
+          PY
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish firmware and Mac companion together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          mapfile -d '' files < <(find artifacts -type f \( -name 'passport.bin' -o -name 'passport.json' -o -name 'ai-passport-macos-*.zip' -o -name 'ai-passport-macos-*.json' \) -print0)
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber

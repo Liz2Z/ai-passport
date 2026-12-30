@@ -117,6 +117,8 @@ impl View {
 /// Screen for the BLE microphone app.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MicView {
+    pub keyboard: bool,
+    pub pairing_code: Option<u32>,
     pub light: u8,
     pub audio: bool,
     pub level: u8,
@@ -130,6 +132,8 @@ pub struct MicView {
 impl Default for MicView {
     fn default() -> Self {
         Self {
+            keyboard: false,
+            pairing_code: None,
             light: 40,
             audio: false,
             level: 0,
@@ -146,9 +150,18 @@ impl MicView {
     pub fn draw(self, t: &mut Tile) {
         let _ = t.clear(BG);
         text(t, 16, 15, "AI Passport", Color::WHITE, true);
-        text(t, 160, 19, "BLE MIC", MINT, false);
+        text(t, 160, 19, "MIC+KEY", MINT, false);
         for (x, c) in [(16, Color::RED), (86, Color::GREEN), (156, Color::BLUE)] {
             rect(t, x, 46, 68, 3, c);
+        }
+        if let Some(code) = self.pairing_code {
+            let mut digits = heapless::String::<6>::new();
+            let _ = write!(digits, "{:06}", code);
+            text(t, 16, 80, "BLUETOOTH PAIRING", GOLD, false);
+            text(t, 16, 120, &digits, Color::WHITE, true);
+            text(t, 16, 160, "Check this code on Mac", SOFT, false);
+            text(t, 16, 185, "If it matches, press OK", MINT, false);
+            return;
         }
         // Link status.
         let (label, c) = match (self.state, self.subscribed, self.armed) {
@@ -195,7 +208,7 @@ impl MicView {
         text(t, 16, 156, &counters, SOFT, false);
         // Guidance.
         let hint = match (self.state, self.subscribed, self.armed) {
-            (LinkState::Advertising, _, _) => "Pair from the Mac receiver",
+            (LinkState::Advertising, _, _) => "Pair in Mac Bluetooth",
             (_, false, _) => "Receiver: subscribe audio",
             (_, true, false) => "Press OK to go on air",
             (LinkState::Streaming, true, true) if self.audio => "Press OK to mute",
@@ -203,10 +216,16 @@ impl MicView {
         };
         text(t, 16, 180, hint, Color::WHITE, false);
         rect(t, 16, 210, 208, 1, LINE);
-        text(t, 16, 224, "LIGHT", SOFT, false);
-        rect(t, 66, 228, 158, 5, LINE);
-        rect(t, 66, 228, u32::from(self.light) * 158 / 100, 5, MINT);
-        for (i, (key, name)) in [(Key::Up, "UP"), (Key::Down, "DOWN"), (Key::Ok, "OK")]
+        text(t, 16, 224, "KEYBOARD", SOFT, false);
+        text(
+            t,
+            110,
+            224,
+            if self.keyboard { "READY" } else { "WAITING" },
+            if self.keyboard { MINT } else { GOLD },
+            false,
+        );
+        for (i, (key, name)) in [(Key::Up, "F13"), (Key::Down, "F14"), (Key::Ok, "MIC")]
             .iter()
             .enumerate()
         {
@@ -222,6 +241,6 @@ impl MicView {
                 false,
             );
         }
-        text(t, 16, 292, "OK Arm/Mute   UP/DOWN Light", SOFT, false);
+        text(t, 16, 292, "UP/DOWN Macro   OK Mic", SOFT, false);
     }
 }
