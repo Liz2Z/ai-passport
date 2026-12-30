@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #[cfg(any(test, target_os = "none"))]
 mod audio;
+pub mod battery;
 #[cfg(target_os = "none")]
 pub mod ble;
 #[cfg(target_os = "none")]

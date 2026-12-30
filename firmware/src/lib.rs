@@ -9,18 +9,23 @@ pub mod ble_mic;
 mod bonding;
 pub mod keyboard;
 pub mod mic;
+pub mod modes;
 mod view;
 use mic::MicLink;
+use modes::{MicNotice, Mode, OkGesture};
 use passport_core::{Application, Event, FRAMES, Key, KeyEvent, Pcm, RATE, Tile, adpcm};
 use view::View;
 
-/// BLE microphone product app: arms with OK, meters the mic, shows the link.
+/// Hardware, microphone and Mac voice-input modes with long-OK navigation.
 pub struct MicApp<'a> {
     link: &'a MicLink,
     live: view::MicView,
     frame: Option<view::MicView>,
     peak: u16,
     block: adpcm::Block,
+    ok: OkGesture,
+    now: u64,
+    notice_until: u64,
 }
 impl<'a> MicApp<'a> {
     pub fn new(link: &'a MicLink) -> Self {
@@ -30,6 +35,9 @@ impl<'a> MicApp<'a> {
             frame: None,
             peak: 0,
             block: [0; adpcm::BLOCK_BYTES],
+            ok: OkGesture::Idle,
+            now: 0,
+            notice_until: 0,
         }
     }
     fn refresh(&mut self) {
@@ -41,53 +49,119 @@ impl<'a> MicApp<'a> {
         self.live.keyboard = self.link.keyboard.ready();
         self.live.pairing_code = self.link.keyboard.pairing_code();
     }
+    fn mute(&self) {
+        self.link.set_armed(false);
+        self.link.clear_queue();
+    }
+
+    fn next_mode(&mut self) {
+        self.mute();
+        self.live.mode = self.live.mode.next();
+        self.live.notice = None;
+        self.live.level = 0;
+        self.peak = 0;
+    }
+
+    fn short_ok(&mut self) {
+        match self.live.mode {
+            Mode::Hardware => return,
+            Mode::VoiceInput => {
+                self.link.keyboard.tap(keyboard::ENTER);
+                return;
+            }
+            Mode::Microphone => (),
+        }
+        let notice = if self.link.armed() {
+            self.mute();
+            MicNotice::Disabled
+        } else if !self.live.audio {
+            MicNotice::AudioOffline
+        } else if !self.link.subscribed() {
+            MicNotice::NoReceiver
+        } else {
+            self.link.clear_queue();
+            self.link.set_armed(true);
+            MicNotice::Enabled
+        };
+        self.live.notice = Some(notice);
+        self.notice_until = self.now.saturating_add(2000);
+        self.refresh();
+    }
+
+    fn key(&mut self, event: KeyEvent) {
+        match event {
+            KeyEvent::Pressed(key) => {
+                self.live.key = Some(key);
+                let pairing = self.link.keyboard.pairing_code().is_some();
+                if key == Key::Ok {
+                    self.ok = if pairing {
+                        self.link.keyboard.confirm_pairing();
+                        OkGesture::Consumed
+                    } else {
+                        OkGesture::Pending
+                    };
+                } else if !pairing {
+                    match (self.live.mode, key) {
+                        (Mode::Hardware, Key::Up) => {
+                            self.live.light = (self.live.light + 10).min(100)
+                        }
+                        (Mode::Hardware, Key::Down) => {
+                            self.live.light = self.live.light.saturating_sub(10).max(10)
+                        }
+                        (Mode::VoiceInput, Key::Up) => self.link.keyboard.tap(keyboard::F13),
+                        (Mode::VoiceInput, Key::Down) => self.link.keyboard.tap(keyboard::F14),
+                        _ => (),
+                    }
+                }
+            }
+            KeyEvent::Released(key) => {
+                if self.live.key == Some(key) {
+                    self.live.key = None;
+                }
+                if key == Key::Ok {
+                    let gesture = core::mem::take(&mut self.ok);
+                    if gesture == OkGesture::Pending && self.link.keyboard.pairing_code().is_none()
+                    {
+                        self.short_ok();
+                    }
+                }
+            }
+            KeyEvent::LongPress(Key::Ok) => {
+                let gesture = core::mem::replace(&mut self.ok, OkGesture::Consumed);
+                if gesture == OkGesture::Pending && self.link.keyboard.pairing_code().is_none() {
+                    self.next_mode();
+                }
+            }
+            KeyEvent::LongPress(_) => (),
+        }
+    }
 }
 impl Application for MicApp<'_> {
     fn event(&mut self, event: Event) {
         match event {
-            Event::Key(KeyEvent::Pressed(key)) => {
-                self.live.key = Some(key);
-                if self.link.keyboard.pairing_code().is_some() {
-                    if key == Key::Ok {
-                        self.link.keyboard.confirm_pairing();
-                    }
-                    return;
-                }
-                match key {
-                    Key::Up => self.link.keyboard.tap(keyboard::F13),
-                    Key::Down => self.link.keyboard.tap(keyboard::F14),
-                    // OK arms or mutes only while the host actually
-                    // subscribes, so a late subscription cannot pick up a
-                    // key pressed while nobody was listening.
-                    Key::Ok if self.link.subscribed() => {
-                        let armed = !self.link.armed();
-                        self.link.set_armed(armed);
-                        if !armed {
-                            self.link.clear_queue();
-                        }
-                    }
-                    Key::Ok => (),
-                }
-            }
-            Event::Key(KeyEvent::Released(_)) => self.live.key = None,
-            Event::Key(KeyEvent::LongPress(Key::Ok)) => self.live.light = 40,
-            Event::Key(KeyEvent::LongPress(_)) => (),
+            Event::Key(event) => self.key(event),
             Event::Audio(ready) => {
                 self.live.audio = ready;
                 if !ready {
+                    self.mute();
                     self.peak = 0;
                     self.live.level = 0;
                 }
             }
+            Event::Battery(reading) => self.live.battery = reading,
             Event::Motion(_) | Event::MotionLost => (),
-            Event::Tick(_) => {
+            Event::Tick(now) => {
+                self.now = now;
                 self.refresh();
+                if self.now >= self.notice_until {
+                    self.live.notice = None;
+                }
                 self.live.level = (core::mem::take(&mut self.peak) / 80).min(100) as u8;
             }
         }
     }
     fn capture(&mut self, input: &Pcm) {
-        if !self.live.audio {
+        if !self.live.audio || self.live.mode != Mode::Microphone {
             return;
         }
         for v in input {
@@ -104,7 +178,14 @@ impl Application for MicApp<'_> {
         out.fill(0);
     }
     fn brightness(&self) -> u8 {
-        self.live.light
+        if self.live.mode == Mode::Microphone
+            && self.live.notice.is_none()
+            && self.link.keyboard.pairing_code().is_none()
+        {
+            0
+        } else {
+            self.live.light
+        }
     }
     fn volume(&self) -> u8 {
         0
@@ -157,6 +238,7 @@ impl Application for Diagnostics {
             }
             Event::Motion(s) => self.live.axes = Some(s.gyro_dps.map(|x| x as i16)),
             Event::MotionLost => self.live.axes = None,
+            Event::Battery(_) => (),
             Event::Tick(_) => {
                 self.live.level = (core::mem::take(&mut self.peak) / 80).min(100) as u8;
             }

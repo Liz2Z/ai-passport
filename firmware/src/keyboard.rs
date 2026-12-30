@@ -4,6 +4,7 @@ use heapless::Deque;
 
 pub const F13: u8 = 0x68;
 pub const F14: u8 = 0x69;
+pub const ENTER: u8 = 0x28;
 pub type Report = [u8; 8];
 
 pub struct KeyboardLink {

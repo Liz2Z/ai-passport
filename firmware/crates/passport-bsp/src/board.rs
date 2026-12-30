@@ -47,6 +47,15 @@ struct Panel {
 }
 impl Panel {
     fn service(&mut self, now: u64, app: &mut impl Application, light: &dyn Fn(u8) -> bool) {
+        let target = app.brightness().min(100);
+        if target == 0 {
+            // Turning off must work even if the panel's SPI retry is pending.
+            if self.brightness != Some(0) && light(0) {
+                self.brightness = Some(0);
+            }
+            self.strip = STRIPS;
+            return;
+        }
         let Some(display) = &mut self.display else {
             return;
         };
@@ -66,8 +75,9 @@ impl Panel {
             self.strip += 1;
             self.visible |= self.strip == STRIPS;
         }
-        let target = app.brightness().min(100);
-        if self.visible && self.brightness != Some(target) {
+        // Finish the new frame before lighting a dark panel, so an old frame
+        // cannot flash while waking for the microphone notification.
+        if self.visible && self.strip == STRIPS && self.brightness != Some(target) {
             if !light(target) {
                 self.retry.failed(now);
                 return;
@@ -86,6 +96,7 @@ pub(crate) struct Runtime<'a> {
     keys: Buttons,
     source: Reader,
     next_tick: u64,
+    next_battery: u64,
     panel: Panel,
     backlight: &'a dyn Fn(u8) -> bool,
     codec: Retry,
@@ -108,6 +119,7 @@ impl<'a> Runtime<'a> {
             keys: Buttons::default(),
             source,
             next_tick: 0,
+            next_battery: 0,
             panel: Panel {
                 display,
                 tile: Tile::default(),
@@ -191,6 +203,11 @@ impl<'a> Runtime<'a> {
         if now >= self.next_tick {
             self.next_tick = now + 100;
             app.event(Event::Tick(now));
+        }
+        if now >= self.next_battery {
+            self.next_battery = now + 5000;
+            let reading = crate::battery::read(&mut self.bus).unwrap_or(None);
+            app.event(Event::Battery(reading));
         }
         self.panel.service(now, app, self.backlight);
         true

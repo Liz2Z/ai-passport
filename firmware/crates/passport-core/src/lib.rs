@@ -18,12 +18,20 @@ pub struct Sample {
     pub gyro_dps: [f32; 3],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryReading {
+    pub percent: u8,
+    pub millivolts: u16,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
     Key(KeyEvent),
     Motion(Sample),
     MotionLost,
     Audio(bool),
+    /// None clears unavailable or invalid fuel-gauge readings.
+    Battery(Option<BatteryReading>),
     /// Monotonic milliseconds since boot, delivered at 10 Hz.
     Tick(u64),
 }

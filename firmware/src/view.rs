@@ -1,4 +1,7 @@
-use crate::mic::LinkState;
+use crate::{
+    mic::LinkState,
+    modes::{MicNotice, Mode},
+};
 use core::fmt::Write as _;
 use embedded_graphics::{
     mono_font::{
@@ -10,7 +13,7 @@ use embedded_graphics::{
     primitives::Rectangle,
     text::{Baseline, Text},
 };
-use passport_core::{Key, Tile};
+use passport_core::{BatteryReading, Key, Tile};
 const BG: Color = Color::new(1, 5, 4);
 const LINE: Color = Color::new(5, 13, 9);
 const SOFT: Color = Color::new(18, 44, 24);
@@ -117,6 +120,9 @@ impl View {
 /// Screen for the BLE microphone app.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MicView {
+    pub mode: Mode,
+    pub notice: Option<MicNotice>,
+    pub battery: Option<BatteryReading>,
     pub keyboard: bool,
     pub pairing_code: Option<u32>,
     pub light: u8,
@@ -132,6 +138,9 @@ pub struct MicView {
 impl Default for MicView {
     fn default() -> Self {
         Self {
+            mode: Mode::Hardware,
+            notice: None,
+            battery: None,
             keyboard: false,
             pairing_code: None,
             light: 40,
@@ -150,7 +159,12 @@ impl MicView {
     pub fn draw(self, t: &mut Tile) {
         let _ = t.clear(BG);
         text(t, 16, 15, "AI Passport", Color::WHITE, true);
-        text(t, 160, 19, "MIC+KEY", MINT, false);
+        let mode_name = match self.mode {
+            Mode::Hardware => "HW 1/3",
+            Mode::Microphone => "MIC 2/3",
+            Mode::VoiceInput => "VOICE 3/3",
+        };
+        text(t, 154, 19, mode_name, MINT, false);
         for (x, c) in [(16, Color::RED), (86, Color::GREEN), (156, Color::BLUE)] {
             rect(t, x, 46, 68, 3, c);
         }
@@ -163,69 +177,32 @@ impl MicView {
             text(t, 16, 185, "If it matches, press OK", MINT, false);
             return;
         }
-        // Link status.
-        let (label, c) = match (self.state, self.subscribed, self.armed) {
-            (LinkState::Advertising, _, _) => ("ADVERTISING", GOLD),
-            (_, false, _) => ("CONNECTED", SOFT),
-            (_, true, false) => ("READY", GOLD),
-            // Truly on air only when the transport reports streaming and
-            // the audio front end is up; MTU or codec trouble shows standby.
-            (LinkState::Streaming, true, true) if self.audio => ("ON AIR", MINT),
-            (_, true, true) => ("STANDBY", SOFT),
-        };
-        text(t, 16, 66, "LINK", SOFT, false);
-        // Right-align the 10 px status word against the panel margin.
-        text(t, 224 - label.len() as i32 * 10, 62, label, c, true);
-        // Input meter.
-        text(t, 16, 100, "MIC", SOFT, false);
-        if self.audio {
-            text(t, 150, 100, "LIVE", MINT, false);
-        } else {
-            text(t, 150, 100, "OFFLINE", GOLD, false);
+        match self.mode {
+            Mode::Hardware => {
+                self.draw_hardware(t);
+                return;
+            }
+            Mode::Microphone => {
+                self.draw_mic_notice(t);
+                return;
+            }
+            Mode::VoiceInput => (),
         }
-        for i in 0..26 {
-            rect(
-                t,
-                16 + i * 8,
-                120,
-                6,
-                18,
-                if i * 100 < i32::from(self.level) * 26 && self.armed {
-                    MINT
-                } else {
-                    LINE
-                },
-            );
-        }
-        // Counters.
-        let mut counters = heapless::String::<24>::new();
-        let _ = write!(
-            counters,
-            "SEQ {}  DROP {}",
-            self.seq,
-            self.dropped.min(9999)
-        );
-        text(t, 16, 156, &counters, SOFT, false);
-        // Guidance.
-        let hint = match (self.state, self.subscribed, self.armed) {
-            (LinkState::Advertising, _, _) => "Pair in Mac Bluetooth",
-            (_, false, _) => "Receiver: subscribe audio",
-            (_, true, false) => "Press OK to go on air",
-            (LinkState::Streaming, true, true) if self.audio => "Press OK to mute",
-            (_, true, true) => "Waiting for stream ...",
-        };
-        text(t, 16, 180, hint, Color::WHITE, false);
-        rect(t, 16, 210, 208, 1, LINE);
-        text(t, 16, 224, "KEYBOARD", SOFT, false);
+        text(t, 16, 66, "KEYBOARD", SOFT, false);
         text(
             t,
-            110,
-            224,
+            150,
+            66,
             if self.keyboard { "READY" } else { "WAITING" },
             if self.keyboard { MINT } else { GOLD },
             false,
         );
-        for (i, (key, name)) in [(Key::Up, "F13"), (Key::Down, "F14"), (Key::Ok, "MIC")]
+        text(t, 16, 103, "MAC VOICE INPUT", Color::WHITE, true);
+        text(t, 16, 139, "UP     F13 / Mac shortcut", SOFT, false);
+        text(t, 16, 162, "DOWN   F14 / Mac shortcut", SOFT, false);
+        text(t, 16, 185, "OK     Return / Enter", MINT, false);
+        text(t, 16, 216, "Audio: Mac selected input", SOFT, false);
+        for (i, (key, name)) in [(Key::Up, "F13"), (Key::Down, "F14"), (Key::Ok, "ENTER")]
             .iter()
             .enumerate()
         {
@@ -241,6 +218,58 @@ impl MicView {
                 false,
             );
         }
-        text(t, 16, 292, "UP/DOWN Macro   OK Mic", SOFT, false);
+        text(t, 16, 287, "UP/DOWN Macro   OK Enter", SOFT, false);
+        text(t, 16, 305, "HOLD OK: next mode", SOFT, false);
+    }
+
+    fn draw_hardware(self, t: &mut Tile) {
+        text(t, 16, 66, "BATTERY", SOFT, false);
+        if let Some(battery) = self.battery {
+            let mut value = heapless::String::<16>::new();
+            let _ = write!(value, "{}%", battery.percent);
+            text(t, 16, 94, &value, Color::WHITE, true);
+            rect(t, 16, 124, 208, 10, LINE);
+            rect(t, 16, 124, u32::from(battery.percent) * 208 / 100, 10, MINT);
+            value.clear();
+            let _ = write!(value, "{} mV", battery.millivolts);
+            text(t, 16, 150, &value, SOFT, false);
+        } else {
+            text(t, 16, 100, "UNAVAILABLE", GOLD, true);
+            text(t, 16, 135, "Waiting for fuel gauge", SOFT, false);
+        }
+        text(t, 16, 193, "SCREEN BRIGHTNESS", SOFT, false);
+        let mut light = heapless::String::<8>::new();
+        let _ = write!(light, "{}%", self.light);
+        text(t, 174, 193, &light, MINT, false);
+        rect(t, 16, 221, 208, 8, LINE);
+        rect(t, 16, 221, u32::from(self.light) * 208 / 100, 8, MINT);
+        text(
+            t,
+            16,
+            252,
+            "UP: brighter  DOWN: dimmer",
+            Color::WHITE,
+            false,
+        );
+        text(t, 16, 277, "Microphone is muted", SOFT, false);
+        text(t, 16, 302, "HOLD OK: next mode", SOFT, false);
+    }
+
+    fn draw_mic_notice(self, t: &mut Tile) {
+        let (label, color) = match self.notice {
+            Some(MicNotice::Enabled) if !self.armed => ("MIC OFF", GOLD),
+            Some(MicNotice::Enabled) if self.state == LinkState::Streaming && self.audio => {
+                ("MIC ON", MINT)
+            }
+            Some(MicNotice::Enabled) => ("STARTING...", GOLD),
+            Some(MicNotice::Disabled) => ("MIC OFF", GOLD),
+            Some(MicNotice::NoReceiver) => ("NO RECEIVER", GOLD),
+            Some(MicNotice::AudioOffline) => ("MIC OFFLINE", GOLD),
+            None => return,
+        };
+        text(t, 120 - label.len() as i32 * 5, 125, label, color, true);
+        text(t, 16, 178, "Screen off after 2 seconds", SOFT, false);
+        text(t, 16, 277, "OK: microphone on / off", SOFT, false);
+        text(t, 16, 302, "HOLD OK: next mode", SOFT, false);
     }
 }
