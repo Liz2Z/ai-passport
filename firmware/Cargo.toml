@@ -22,11 +22,27 @@ test = false
 [dependencies]
 passport-core = { path = "crates/passport-core" }
 embedded-graphics.workspace = true
+heapless = { version = "0.8", default-features = false }
 
 [target.'cfg(target_os = "none")'.dependencies]
 esp-hal = { version = "=1.0.0", features = ["esp32c3", "unstable"] }
 esp-bootloader-esp-idf = { version = "=0.4.0", features = ["esp32c3"] }
 esp-println = { version = "=0.16.1", default-features = false, features = ["esp32c3","jtag-serial","critical-section"] }
+esp-alloc = "0.9"
+embassy-executor = { version = "0.9", default-features = false }
+embassy-futures = "0.1"
+embassy-sync = "0.7"
+embassy-time = "0.5"
+static_cell = "2"
+trouble-host = { version = "=0.5.1", default-features = false, features = [
+    "gatt",
+    "peripheral",
+    "derive",
+    "default-packet-pool",
+    "default-packet-pool-mtu-251",
+    "default-packet-pool-size-16",
+] }
+esp-rtos = { version = "=0.2.0", features = ["embassy", "esp-radio", "esp32c3"] }
 passport-bsp = { path = "crates/passport-bsp" }
 
 [profile.release]

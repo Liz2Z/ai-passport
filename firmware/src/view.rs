@@ -1,3 +1,5 @@
+use crate::mic::LinkState;
+use core::fmt::Write as _;
 use embedded_graphics::{
     mono_font::{
         MonoTextStyle,
@@ -109,5 +111,117 @@ impl View {
             );
         }
         text(t, 16, 292, "UP/DOWN Light    OK Play tone", SOFT, false);
+    }
+}
+
+/// Screen for the BLE microphone app.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MicView {
+    pub light: u8,
+    pub audio: bool,
+    pub level: u8,
+    pub state: LinkState,
+    pub armed: bool,
+    pub subscribed: bool,
+    pub seq: u16,
+    pub dropped: u32,
+    pub key: Option<Key>,
+}
+impl Default for MicView {
+    fn default() -> Self {
+        Self {
+            light: 40,
+            audio: false,
+            level: 0,
+            state: LinkState::Advertising,
+            armed: false,
+            subscribed: false,
+            seq: 0,
+            dropped: 0,
+            key: None,
+        }
+    }
+}
+impl MicView {
+    pub fn draw(self, t: &mut Tile) {
+        let _ = t.clear(BG);
+        text(t, 16, 15, "AI Passport", Color::WHITE, true);
+        text(t, 160, 19, "BLE MIC", MINT, false);
+        for (x, c) in [(16, Color::RED), (86, Color::GREEN), (156, Color::BLUE)] {
+            rect(t, x, 46, 68, 3, c);
+        }
+        // Link status.
+        let (label, c) = match (self.state, self.subscribed, self.armed) {
+            (LinkState::Advertising, _, _) => ("ADVERTISING", GOLD),
+            (_, false, _) => ("CONNECTED", SOFT),
+            (_, true, false) => ("READY", GOLD),
+            // Truly on air only when the transport reports streaming and
+            // the audio front end is up; MTU or codec trouble shows standby.
+            (LinkState::Streaming, true, true) if self.audio => ("ON AIR", MINT),
+            (_, true, true) => ("STANDBY", SOFT),
+        };
+        text(t, 16, 66, "LINK", SOFT, false);
+        // Right-align the 10 px status word against the panel margin.
+        text(t, 224 - label.len() as i32 * 10, 62, label, c, true);
+        // Input meter.
+        text(t, 16, 100, "MIC", SOFT, false);
+        if self.audio {
+            text(t, 150, 100, "LIVE", MINT, false);
+        } else {
+            text(t, 150, 100, "OFFLINE", GOLD, false);
+        }
+        for i in 0..26 {
+            rect(
+                t,
+                16 + i * 8,
+                120,
+                6,
+                18,
+                if i * 100 < i32::from(self.level) * 26 && self.armed {
+                    MINT
+                } else {
+                    LINE
+                },
+            );
+        }
+        // Counters.
+        let mut counters = heapless::String::<24>::new();
+        let _ = write!(
+            counters,
+            "SEQ {}  DROP {}",
+            self.seq,
+            self.dropped.min(9999)
+        );
+        text(t, 16, 156, &counters, SOFT, false);
+        // Guidance.
+        let hint = match (self.state, self.subscribed, self.armed) {
+            (LinkState::Advertising, _, _) => "Pair from the Mac receiver",
+            (_, false, _) => "Receiver: subscribe audio",
+            (_, true, false) => "Press OK to go on air",
+            (LinkState::Streaming, true, true) if self.audio => "Press OK to mute",
+            (_, true, true) => "Waiting for stream ...",
+        };
+        text(t, 16, 180, hint, Color::WHITE, false);
+        rect(t, 16, 210, 208, 1, LINE);
+        text(t, 16, 224, "LIGHT", SOFT, false);
+        rect(t, 66, 228, 158, 5, LINE);
+        rect(t, 66, 228, u32::from(self.light) * 158 / 100, 5, MINT);
+        for (i, (key, name)) in [(Key::Up, "UP"), (Key::Down, "DOWN"), (Key::Ok, "OK")]
+            .iter()
+            .enumerate()
+        {
+            let x = 16 + i as i32 * 71;
+            let on = self.key == Some(*key);
+            rect(t, x, 252, 66, 28, if on { MINT } else { LINE });
+            text(
+                t,
+                x + 33 - name.len() as i32 * 7 / 2,
+                259,
+                name,
+                if on { BG } else { Color::WHITE },
+                false,
+            );
+        }
+        text(t, 16, 292, "OK Arm/Mute   UP/DOWN Light", SOFT, false);
     }
 }

@@ -1,6 +1,10 @@
 //! Single owner of GPIO, shared I2C, and synchronous peripheral scheduling.
+//!
+//! `run` uses a blocking loop. `run_ble` polls the board alongside the
+//! application-provided BLE transport. Both share [`bringup`].
 use crate::{
-    audio, buttons,
+    audio, ble,
+    buttons::Reader,
     display::{self, Display},
     motion::Motion,
 };
@@ -8,8 +12,18 @@ use esp_hal::{
     Blocking,
     delay::Delay,
     i2c::master::{Config, I2c},
-    peripherals::Peripherals,
+    interrupt::software::SoftwareInterruptControl,
+    ledc::{
+        LSGlobalClkSource, Ledc, LowSpeed,
+        channel::{self, ChannelIFace},
+        timer::{self, TimerIFace},
+    },
+    peripherals::{
+        ADC1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8, GPIO9, GPIO10, GPIO20,
+        I2C0, Peripherals, SPI2,
+    },
     time::{Instant, Rate},
+    timer::timg::TimerGroup,
 };
 use esp_println::println;
 use passport_core::{
@@ -64,13 +78,13 @@ impl Panel {
     }
 }
 
-struct Runtime<'a> {
+pub(crate) struct Runtime<'a> {
     bus: I2c<'static, Blocking>,
     imu: Option<Motion>,
     gate: MotionGate,
     next_motion: u64,
     keys: Buttons,
-    read_mv: &'a mut dyn FnMut() -> Option<u16>,
+    source: Reader,
     next_tick: u64,
     panel: Panel,
     backlight: &'a dyn Fn(u8) -> bool,
@@ -78,14 +92,44 @@ struct Runtime<'a> {
     volume: Option<u8>,
     online: Option<bool>,
 }
-impl Runtime<'_> {
+impl<'a> Runtime<'a> {
+    fn new(
+        bus: I2c<'static, Blocking>,
+        imu: Option<Motion>,
+        source: Reader,
+        display: Option<Display>,
+        backlight: &'a dyn Fn(u8) -> bool,
+    ) -> Self {
+        Self {
+            bus,
+            imu,
+            gate: MotionGate::default(),
+            next_motion: 0,
+            keys: Buttons::default(),
+            source,
+            next_tick: 0,
+            panel: Panel {
+                display,
+                tile: Tile::default(),
+                strip: STRIPS,
+                retry: Retry::default(),
+                brightness: None,
+                visible: false,
+            },
+            backlight,
+            codec: Retry::default(),
+            volume: None,
+            online: None,
+        }
+    }
     fn audio_status(&mut self, app: &mut impl Application, ready: bool) {
         if self.online != Some(ready) {
             self.online = Some(ready);
             app.event(Event::Audio(ready));
         }
     }
-    fn service(
+    /// One service pass without pacing. Async runtimes yield between calls.
+    pub(crate) fn poll(
         &mut self,
         app: &mut impl Application,
         stream: Option<&mut audio::stream::Audio<'_>>,
@@ -96,11 +140,11 @@ impl Runtime<'_> {
                 let volume = app.volume().min(100);
                 if self.volume != Some(volume) {
                     let init = if self.volume.is_none() {
-                        audio::init(&mut self.bus, &mut Delay::new())
+                        crate::audio::init(&mut self.bus, &mut Delay::new())
                     } else {
                         Ok(())
                     };
-                    match init.and_then(|_| audio::volume(&mut self.bus, volume)) {
+                    match init.and_then(|_| crate::audio::volume(&mut self.bus, volume)) {
                         Ok(()) => {
                             self.volume = Some(volume);
                             self.codec.success();
@@ -123,7 +167,7 @@ impl Runtime<'_> {
             self.audio_status(app, false);
         }
         let now = millis();
-        if let Some(mv) = (self.read_mv)()
+        if let Some(mv) = self.source.read_mv()
             && let Some(event) = self.keys.update(mv, now)
         {
             app.event(Event::Key(event));
@@ -149,21 +193,42 @@ impl Runtime<'_> {
             app.event(Event::Tick(now));
         }
         self.panel.service(now, app, self.backlight);
-        Delay::new().delay_millis(1);
         true
+    }
+    fn service(
+        &mut self,
+        app: &mut impl Application,
+        stream: Option<&mut audio::stream::Audio<'_>>,
+    ) -> bool {
+        let ok = self.poll(app, stream);
+        Delay::new().delay_millis(1);
+        ok
     }
 }
 
-/// Owns all peripherals for the lifetime of the application.
-pub fn run(p: Peripherals, mut app: impl Application) -> ! {
-    let mut bus = I2c::new(
-        p.I2C0,
-        Config::default().with_frequency(Rate::from_khz(100)),
-    )
-    .expect("invalid I2C clock")
-    .with_sda(p.GPIO10)
-    .with_scl(p.GPIO7);
-    let mut mv = buttons::reader(p.ADC1, p.GPIO0);
+/// Bring-up pin bundle: bus, keys, panel. One struct so [`bringup`] stays
+/// within argument limits and every pin remains visible at the call site.
+struct Rig {
+    bus: (I2C0<'static>, GPIO10<'static>, GPIO7<'static>),
+    keys: (ADC1<'static>, GPIO0<'static>),
+    panel: (
+        SPI2<'static>,
+        GPIO8<'static>,
+        GPIO9<'static>,
+        GPIO1<'static>,
+        GPIO20<'static>,
+    ),
+}
+
+/// Bring up the shared rig: bus, codec probe, buttons, and panel.
+fn bringup<'a>(rig: Rig, backlight: &'a dyn Fn(u8) -> bool) -> Runtime<'a> {
+    let (i2c0, sda, scl) = rig.bus;
+    let (adc, key) = rig.keys;
+    let (spi, sck, mosi, cs, dc) = rig.panel;
+    let mut bus = I2c::new(i2c0, Config::default().with_frequency(Rate::from_khz(100)))
+        .expect("invalid I2C clock")
+        .with_sda(sda)
+        .with_scl(scl);
     let imu = Motion::init(&mut bus, &mut Delay::new()).unwrap_or_else(|e| {
         println!("imu init {:?}", e);
         None
@@ -173,32 +238,29 @@ pub fn run(p: Peripherals, mut app: impl Application) -> ! {
         env!("CARGO_PKG_VERSION"),
         imu.is_some()
     );
+    let display = Display::new(spi, sck, mosi, cs, dc)
+        .map_err(|e| println!("panel init {:?}", e))
+        .ok();
+    Runtime::new(bus, imu, Reader::new(adc, key), display, backlight)
+}
+
+type AudioPins = (
+    GPIO6<'static>,
+    GPIO5<'static>,
+    GPIO3<'static>,
+    GPIO2<'static>,
+    GPIO4<'static>,
+);
+
+/// Diagnostics boot: blocking service loop, no radio.
+pub fn run(p: Peripherals, mut app: impl Application) -> ! {
     display::with_backlight(p.LEDC, p.GPIO21, |backlight| {
-        let display = Display::new(p.SPI2, p.GPIO8, p.GPIO9, p.GPIO1, p.GPIO20)
-            .map_err(|e| println!("panel init {:?}", e))
-            .ok();
-        let panel = Panel {
-            display,
-            tile: Tile::default(),
-            strip: STRIPS,
-            retry: Retry::default(),
-            brightness: None,
-            visible: false,
+        let rig = Rig {
+            bus: (p.I2C0, p.GPIO10, p.GPIO7),
+            keys: (p.ADC1, p.GPIO0),
+            panel: (p.SPI2, p.GPIO8, p.GPIO9, p.GPIO1, p.GPIO20),
         };
-        let mut rt = Runtime {
-            bus,
-            imu,
-            gate: MotionGate::default(),
-            next_motion: 0,
-            keys: Buttons::default(),
-            read_mv: &mut mv,
-            next_tick: 0,
-            panel,
-            backlight,
-            codec: Retry::default(),
-            volume: None,
-            online: None,
-        };
+        let mut rt = bringup(rig, backlight);
         audio::stream::run(
             p.I2S0,
             p.DMA_CH0,
@@ -212,4 +274,59 @@ pub fn run(p: Peripherals, mut app: impl Application) -> ! {
             },
         )
     })
+}
+
+/// BLE microphone boot: scheduler, radio, board rig, then the application's
+/// transport. The transport closure receives the HCI connector, builds its
+/// own host stack and GATT table, and never returns; `link` and product
+/// policy stay on the application side.
+pub async fn run_ble<A, T>(p: Peripherals, mut app: A, transport: T) -> !
+where
+    A: Application,
+    T: AsyncFnOnce(ble::Connector<'_>),
+{
+    // Radio scheduler and BLE controller.
+    let timg0 = TimerGroup::new(p.TIMG0);
+    let interrupts = SoftwareInterruptControl::new(p.SW_INTERRUPT);
+    esp_rtos::start(timg0.timer0, interrupts.software_interrupt0);
+    let radio = esp_radio::init().expect("radio scheduler init");
+    let connector = ble::connector(p.BT, &radio, esp_radio::ble::Config::default());
+
+    // Board rig. The LEDC channel borrows its timer, so the backlight
+    // closure and everything using it stay in this frame.
+    let mut backlight_ledc = Ledc::new(p.LEDC);
+    backlight_ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
+    let mut backlight_timer = backlight_ledc.timer::<LowSpeed>(timer::Number::Timer0);
+    backlight_timer
+        .configure(timer::config::Config {
+            duty: timer::config::Duty::Duty10Bit,
+            clock_source: timer::LSClockSource::APBClk,
+            frequency: Rate::from_khz(5),
+        })
+        .expect("invalid backlight PWM timer");
+    let mut backlight_channel = backlight_ledc.channel(channel::Number::Channel0, p.GPIO21);
+    backlight_channel
+        .configure(channel::config::Config {
+            timer: &backlight_timer,
+            duty_pct: 0,
+            drive_mode: esp_hal::gpio::DriveMode::PushPull,
+        })
+        .expect("invalid backlight PWM channel");
+    let light = |percent: u8| backlight_channel.set_duty(percent.min(100)).is_ok();
+
+    let rig = Rig {
+        bus: (p.I2C0, p.GPIO10, p.GPIO7),
+        keys: (p.ADC1, p.GPIO0),
+        panel: (p.SPI2, p.GPIO8, p.GPIO9, p.GPIO1, p.GPIO20),
+    };
+    let mut rt = bringup(rig, &light);
+    let pins: AudioPins = (p.GPIO6, p.GPIO5, p.GPIO3, p.GPIO2, p.GPIO4);
+    let audio_fut =
+        audio::stream::drive(p.I2S0, p.DMA_CH0, pins, |stream| rt.poll(&mut app, stream));
+    // Neither side completes while the device is alive; park on the odd
+    // chance one does.
+    embassy_futures::select::select(audio_fut, transport(connector)).await;
+    loop {
+        embassy_time::Timer::after_millis(1000).await;
+    }
 }
