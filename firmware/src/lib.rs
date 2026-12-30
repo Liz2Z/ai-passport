@@ -1,9 +1,115 @@
-//! Diagnostic application. No target-specific imports or allocation.
+//! Microphone and diagnostic applications. BLE transport is device-only.
 #![no_std]
 #![forbid(unsafe_code)]
+#[cfg(target_os = "none")]
+pub mod ble_mic;
+pub mod mic;
 mod view;
-use passport_core::{Application, Event, FRAMES, Key, KeyEvent, Pcm, RATE, Tile};
+use mic::MicLink;
+use passport_core::{Application, Event, FRAMES, Key, KeyEvent, Pcm, RATE, Tile, adpcm};
 use view::View;
+
+/// BLE microphone product app: arms with OK, meters the mic, shows the link.
+pub struct MicApp<'a> {
+    link: &'a MicLink,
+    live: view::MicView,
+    frame: Option<view::MicView>,
+    peak: u16,
+    block: adpcm::Block,
+}
+impl<'a> MicApp<'a> {
+    pub fn new(link: &'a MicLink) -> Self {
+        Self {
+            link,
+            live: view::MicView::default(),
+            frame: None,
+            peak: 0,
+            block: [0; adpcm::BLOCK_BYTES],
+        }
+    }
+    fn refresh(&mut self) {
+        self.live.state = self.link.state();
+        self.live.armed = self.link.armed();
+        self.live.subscribed = self.link.subscribed();
+        self.live.seq = self.link.seq();
+        self.live.dropped = self.link.dropped();
+    }
+}
+impl Application for MicApp<'_> {
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Key(KeyEvent::Pressed(key)) => {
+                self.live.key = Some(key);
+                match key {
+                    Key::Up => self.live.light = (self.live.light + 10).min(100),
+                    Key::Down => self.live.light = self.live.light.saturating_sub(10).max(10),
+                    // OK arms or mutes only while the host actually
+                    // subscribes, so a late subscription cannot pick up a
+                    // key pressed while nobody was listening.
+                    Key::Ok if self.link.subscribed() => {
+                        let armed = !self.link.armed();
+                        self.link.set_armed(armed);
+                        if !armed {
+                            self.link.clear_queue();
+                        }
+                    }
+                    Key::Ok => (),
+                }
+            }
+            Event::Key(KeyEvent::Released(_)) => self.live.key = None,
+            Event::Key(KeyEvent::LongPress(Key::Ok)) => self.live.light = 40,
+            Event::Key(KeyEvent::LongPress(_)) => (),
+            Event::Audio(ready) => {
+                self.live.audio = ready;
+                if !ready {
+                    self.peak = 0;
+                    self.live.level = 0;
+                }
+            }
+            Event::Motion(_) | Event::MotionLost => (),
+            Event::Tick(_) => {
+                self.refresh();
+                self.live.level = (core::mem::take(&mut self.peak) / 80).min(100) as u8;
+            }
+        }
+    }
+    fn capture(&mut self, input: &Pcm) {
+        if !self.live.audio {
+            return;
+        }
+        for v in input {
+            self.peak = self.peak.max(v.unsigned_abs());
+        }
+        if self.link.armed() && self.link.subscribed() {
+            adpcm::encode_block(input, &mut self.block);
+            self.link.push_block(&self.block);
+        }
+    }
+    fn render(&mut self, out: &mut Pcm) {
+        // The speaker stays silent in mic mode; volume() = 0 keeps the DAC
+        // muted at the codec level too.
+        out.fill(0);
+    }
+    fn brightness(&self) -> u8 {
+        self.live.light
+    }
+    fn volume(&self) -> u8 {
+        0
+    }
+    fn begin_frame(&mut self) -> bool {
+        self.refresh();
+        if self.frame == Some(self.live) {
+            return false;
+        }
+        self.frame = Some(self.live);
+        true
+    }
+    fn draw(&self, tile: &mut Tile) {
+        if let Some(frame) = self.frame {
+            frame.draw(tile)
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Diagnostics {

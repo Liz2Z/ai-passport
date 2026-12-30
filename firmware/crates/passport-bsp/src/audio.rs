@@ -107,6 +107,17 @@ pub mod stream {
         GPIO2<'static>,
         GPIO4<'static>,
     );
+    // TX supplies BCLK/WS. RX must follow that same WS edge, not start
+    // an independent frame counter before TX starts (ESP-IDF full duplex).
+    fn share_clocks() {
+        let regs = I2S0::regs();
+        regs.tx_conf()
+            .modify(|_, w| w.sig_loopback().set_bit().tx_update().clear_bit());
+        regs.rx_conf()
+            .modify(|_, w| w.rx_slave_mod().set_bit().rx_update().clear_bit());
+        regs.tx_conf().modify(|_, w| w.tx_update().set_bit());
+        regs.rx_conf().modify(|_, w| w.rx_update().set_bit());
+    }
     pub fn run(
         port: I2S0<'static>,
         dma: DMA_CH0<'static>,
@@ -132,12 +143,7 @@ pub mod stream {
             .build(td);
         let mut rx = i2s.i2s_rx.with_din(din).build(rd);
         // Share TX bit and word clocks with RX, as in the local Gezi C3 driver.
-        I2S0::regs()
-            .tx_conf()
-            .modify(|_, w| w.sig_loopback().set_bit());
-        I2S0::regs()
-            .tx_conf()
-            .modify(|_, w| w.tx_update().set_bit());
+        share_clocks();
         // A failed transfer must be dropped before its buffers can be rearmed.
         // Continue servicing the application during restart backoff.
         let mut retry = passport_core::health::Retry::default();
@@ -166,6 +172,73 @@ pub mod stream {
             retry.failed(now());
             while !retry.ready(now()) {
                 work(None);
+            }
+        }
+    }
+    /// Async twin of [`run`] for the BLE runtime. `work` performs one
+    /// synchronous service pass and reports whether to keep going; pacing
+    /// happens here so no borrow spans an await and the audio drivers never
+    /// leave this frame.
+    pub async fn drive<F>(
+        port: I2S0<'static>,
+        dma: DMA_CH0<'static>,
+        (mclk, bclk, ws, dout, din): Pins,
+        mut work: F,
+    ) -> !
+    where
+        F: FnMut(Option<&mut Audio<'_>>) -> bool,
+    {
+        let (rb, rd, tb, td) = esp_hal::dma_circular_buffers!(RING);
+        let i2s = I2s::new(
+            port,
+            dma,
+            Config::new_tdm_philips()
+                .with_sample_rate(Rate::from_hz(RATE))
+                .with_data_format(DataFormat::Data16Channel16)
+                .with_channels(Channels::STEREO),
+        )
+        .expect("invalid I2S clock configuration")
+        .with_mclk(mclk);
+        let mut tx = i2s
+            .i2s_tx
+            .with_bclk(bclk)
+            .with_ws(ws)
+            .with_dout(dout)
+            .build(td);
+        let mut rx = i2s.i2s_rx.with_din(din).build(rd);
+        share_clocks();
+        let mut retry = passport_core::health::Retry::default();
+        let now = || {
+            esp_hal::time::Instant::now()
+                .duration_since_epoch()
+                .as_millis()
+        };
+        loop {
+            tb.fill(0);
+            let start = now();
+            match rx.read_dma_circular(rb) {
+                Ok(rx) => match tx.write_dma_circular(tb) {
+                    Ok(tx) => {
+                        let mut audio = Audio {
+                            rx,
+                            tx,
+                            scratch: [0; RING],
+                        };
+                        while work(Some(&mut audio)) {
+                            embassy_time::Timer::after_millis(1).await;
+                        }
+                    }
+                    Err(e) => esp_println::println!("audio tx start {:?}", e),
+                },
+                Err(e) => esp_println::println!("audio rx start {:?}", e),
+            }
+            if now() - start > 5000 {
+                retry.success();
+            }
+            retry.failed(now());
+            while !retry.ready(now()) {
+                work(None);
+                embassy_time::Timer::after_millis(5).await;
             }
         }
     }

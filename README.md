@@ -1,6 +1,6 @@
 # AI Passport Motion · ESP32-C3
 
-Rust 2024 / no_std / 8 MiB Flash / 无 PSRAM。默认固件是一个使用公开应用接口的硬件自检程序。当前通过主机模拟和交叉编译，实机状态见 [验收清单](docs/acceptance.md)。
+Rust 2024 / no_std / 8 MiB Flash / 无 PSRAM。默认固件是 BLE 麦克风产品（见下节），同时保留硬件自检应用。当前通过主机模拟和交叉编译，实机状态见 [验收清单](docs/acceptance.md)。
 
 ## 快速开始
 
@@ -24,6 +24,7 @@ just ci
 | `just check` | 格式、主机与目标 Clippy、单元测试、模拟器和 C3 编译 |
 | `just image` | 生成合并镜像 [passport.bin](firmware/target/passport.bin) 和 [校验报告](firmware/target/passport.json) |
 | `just ci` | 完整检查、打包和镜像校验，供本地及 [GitHub Actions](.github/workflows/firmware.yml) 调用 |
+| `just mic-receiver` | 运行 Mac 端 BLE 麦克风接收端（需先创建 `.local/mic-venv`，见 scripts/mic/README.md） |
 
 ## 代码导航
 
@@ -48,6 +49,18 @@ just ci
 | 喇叭 | `render` 写入已清零的 PCM 块，`volume` 返回 0–100。默认静音 |
 | 显示 | `begin_frame` 固定快照，`draw` 用 embedded-graphics 画绝对坐标，`brightness` 返回 0–100 |
 | NFC | 手机或外置读写器操作被动标签，详见下节 |
+
+## 蓝牙麦克风
+
+默认固件把设备变成自定义 BLE 麦克风：广播 `Passport Mic`，Mac 接收端连接并订阅音频特征后，在设备上按 OK 开麦（屏幕 ON AIR），再按 OK 静音；断线或退订后一切复位，必须重新订阅并按 OK 才会再出声。音频 16 kHz IMA-ADPCM、20 ms 独立帧带序号，经重采样写入 BlackHole 2ch 供任意应用选作系统麦克风。
+
+```sh
+python3 -m venv .local/mic-venv
+.local/mic-venv/bin/pip install bleak sounddevice numpy
+.local/mic-venv/bin/python scripts/mic/receiver.py   # --list 先看设备
+```
+
+限制：BLE 链路未加密；吞吐不足时设备端主动丢帧保持实时，接收端补静音。详见 [scripts/mic/README.md](scripts/mic/README.md)。设备尚未刷写验证，见验收清单。
 
 ## NFC
 

@@ -1,6 +1,7 @@
 //! Portable contract between applications and the board runtime.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod adpcm;
 pub mod health;
 pub mod input;
 pub mod screen;

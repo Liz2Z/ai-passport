@@ -24,3 +24,6 @@ image: firmware
     python3 scripts/tools/verify_image.py firmware/target/passport.bin
 
 ci: check image
+
+mic-receiver:
+    .local/mic-venv/bin/python scripts/mic/receiver.py

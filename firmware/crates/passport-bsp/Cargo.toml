@@ -12,3 +12,12 @@ embedded-hal = "1"
 esp-hal = { version = "=1.0.0", features = ["esp32c3", "unstable"] }
 esp-println = { version = "=0.16.1", default-features = false, features = ["esp32c3","jtag-serial","critical-section"] }
 nb = "1"
+embassy-futures = "0.1"
+embassy-time = "0.5"
+esp-rtos = { version = "=0.2.0", features = ["embassy", "esp-radio", "esp32c3"] }
+esp-radio = { version = "=0.17.0", default-features = false, features = [
+    "esp32c3",
+    "ble",
+    "esp-alloc",
+    "unstable",
+] }
